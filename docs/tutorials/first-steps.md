@@ -24,14 +24,13 @@ serves the tags that this page uses, on `127.0.0.1`.
 
 ## Step 1: add the library
 
-The jars are not in a public Maven repository. Build the library from source. The [README](../../README.md#build) gives the commands.
-Then add the dependency to your project. Replace `VERSION` with the version in the `pom.xml` of this repository:
+Add the dependency to your project. Maven gets it from Maven Central:
 
 ```xml
 <dependency>
     <groupId>com.monindo.protocol</groupId>
     <artifactId>ethip-client</artifactId>
-    <version>VERSION</version>
+    <version>0.1.1</version>
 </dependency>
 ```
 

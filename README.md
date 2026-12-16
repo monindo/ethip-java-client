@@ -31,6 +31,26 @@ deviation of the server. See the [compatibility matrix](docs/reference/compatibi
 - A reply without the reply bit is refused. A [setting](docs/reference/configuration.md) accepts it.
 - Every service and its limits: [Supported services](docs/reference/supported-services.md).
 
+## Add the dependency
+
+Maven Central has the library. Add it to the `pom.xml` of your project:
+
+```xml
+<dependency>
+    <groupId>com.monindo.protocol</groupId>
+    <artifactId>ethip-client</artifactId>
+    <version>0.1.1</version>
+</dependency>
+```
+
+With Gradle:
+
+```kotlin
+implementation("com.monindo.protocol:ethip-client:0.1.1")
+```
+
+The client brings ethip-common with it.
+
 ## Quick start
 
 ```java
@@ -69,8 +89,9 @@ The results are in the [compatibility matrix](docs/reference/compatibility.md).
 
 ## Build
 
-You need JDK 21 or later and Maven 3.9 or later. Clone `ethip-java-common`, `ethip-java-client` and
-`ethip-java-server` into the same parent directory. Build them in that order. In each repository, run:
+To build the library from the sources, you need JDK 21 or later and Maven 3.9 or later. Clone `ethip-java-common`,
+`ethip-java-client` and `ethip-java-server` into the same parent directory. Build them in that order. In each
+repository, run:
 
 ```bash
 mvn -B install

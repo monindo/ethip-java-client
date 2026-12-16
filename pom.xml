@@ -4,11 +4,12 @@
 
     <groupId>com.monindo.protocol</groupId>
     <artifactId>ethip-client</artifactId>
-    <version>0.1.0</version>
+    <version>0.1.1</version>
     <packaging>jar</packaging>
 
     <name>ethip-client</name>
     <description>A Java client for EtherNet/IP and CIP devices. Read and write Logix tags, exchange cyclic I/O data, and call any CIP service.</description>
+    <url>https://github.com/monindo/ethip-java-client</url>
 
     <licenses>
         <license>
@@ -18,11 +19,19 @@
         </license>
     </licenses>
 
+    <developers>
+        <developer>
+            <name>Monindo</name>
+            <email>dev@monindo.com</email>
+            <organization>Monindo</organization>
+        </developer>
+    </developers>
+
     <scm>
         <connection>scm:git:https://github.com/monindo/ethip-java-client.git</connection>
         <developerConnection>scm:git:https://github.com/monindo/ethip-java-client.git</developerConnection>
         <url>https://github.com/monindo/ethip-java-client</url>
-        <tag>v0.1.0</tag>
+        <tag>v0.1.1</tag>
     </scm>
 
     <properties>
@@ -31,7 +40,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <!-- Reproducible builds: fixed entry timestamps in the JAR. -->
-        <project.build.outputTimestamp>2026-12-16T07:38:23Z</project.build.outputTimestamp>
+        <project.build.outputTimestamp>2026-12-16T19:22:42Z</project.build.outputTimestamp>
 
         <!-- Knowledge base, read only by the tests that check the repository against it (internal/ethip/building.md). -->
         <ethip.kb.dir>${project.basedir}/../ethip-specs/knowledge-base</ethip.kb.dir>
@@ -44,7 +53,7 @@
         <interop.replay />
 
         <!-- Sibling module (build order: ethip-common, ethip-client, ethip-server). -->
-        <ethip-common.version>0.1.0</ethip-common.version>
+        <ethip-common.version>0.1.1</ethip-common.version>
         <!-- Test dependencies (test scope only). -->
         <junit.version>6.0.3</junit.version>
         <assertj.version>3.27.7</assertj.version>
