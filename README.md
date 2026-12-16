@@ -1,0 +1,106 @@
+# ethip-java-client
+
+A Java client for EtherNet/IP and CIP devices. It reads and writes Logix tags, exchanges cyclic I/O data and calls
+any CIP service. It is part of the [Monindo protocol libraries](#monindo-protocol-libraries).
+
+`com.monindo.protocol:ethip-client` · Java 21 or later · AGPL-3.0-only · no runtime dependency outside the JDK and
+ethip-java-common
+
+**Tested against 10 independent EtherNet/IP servers:** 159 of 176 tests pass, and the other 17 meet a known
+deviation of the server. See the [compatibility matrix](docs/reference/compatibility.md).
+
+## Good at
+
+- Logix tags by name: read, write and list, with structures and large arrays.
+- SLC 500, MicroLogix and PLC-5 data files over [PCCC](docs/how-to/read-pccc.md).
+- Device discovery, explicit messages (unconnected and class 3) and class 1 I/O connections.
+- Defensive decoding: each length is checked before use, and each reply must match its request. A hostile device
+  affects only its own requests.
+- Explicit writes: reads never change a device, and the client never repeats a write after a timeout.
+- A small footprint: no runtime dependency outside the JDK and ethip-java-common.
+
+## Good to know
+
+- Version 0.x: the API can change before 1.0.
+- Not yet tried on physical controllers. Test with your device before you rely on it.
+- PCCC is checked against one third-party simulator only. The character order of PCCC strings is not confirmed.
+- Not available yet: class 0 connections and CIP Security.
+- The list of program tags follows existing practice, not an official document.
+- I/O is cyclic: a change-of-state request is served cyclically. I/O connections above 511 octets are not yet tested
+  against a third-party device.
+- A reply without the reply bit is refused. A [setting](docs/reference/configuration.md) accepts it.
+- Every service and its limits: [Supported services](docs/reference/supported-services.md).
+
+## Quick start
+
+```java
+try (EthipClient client = EthipClient.builder().originator(vendorId, serialNumber).build()) {
+    client.connect();
+    LogixClient logix = client.logix(EthipTarget.logix("192.0.2.10", 0));
+    TagValue value = logix.readTag("Counter").toCompletableFuture().join();
+}
+```
+
+`vendorId` is your CIP vendor id. The library has no default. [First steps](docs/tutorials/first-steps.md) explains
+each line.
+
+## Documentation
+
+| You want to | Read |
+|---|---|
+| Start from zero | [First steps](docs/tutorials/first-steps.md) |
+| Read and write tags | [Tags](docs/how-to/read-and-write-tags.md) |
+| Talk to SLC 500, MicroLogix or PLC-5 | [PCCC](docs/how-to/read-pccc.md) |
+| Exchange cyclic data | [I/O](docs/how-to/run-io.md) |
+| Solve a problem | [Troubleshooting](docs/how-to/troubleshoot.md) |
+| Check a device or library | [Compatibility](docs/reference/compatibility.md) |
+| See every page | [Documentation](docs/README.md) |
+
+## Tested with
+
+The client was tested on 2026-12-14, in containers on an isolated network, against unmodified third-party projects.
+No physical device was tested.
+
+- Servers: OpENer 2.3, cpppo 5.2.5, libplctag ab_server 2.7.2, go-ethernetip (otfabric) 0.19.0, gologix
+  0.44.0-beta, enip (cB-Sigma) 0.2.1, EthernetIpCpp, eipex, enip-sim (steitec) and cipdip.
+- PCCC: the SLC 500, MicroLogix and PLC-5 emulations of ab_server.
+
+The results are in the [compatibility matrix](docs/reference/compatibility.md).
+
+## Build
+
+You need JDK 21 or later and Maven 3.9 or later. Clone `ethip-java-common`, `ethip-java-client` and
+`ethip-java-server` into the same parent directory. Build them in that order. In each repository, run:
+
+```bash
+mvn -B install
+```
+
+## Security
+
+EtherNet/IP has no authentication and no encryption, and this library does not implement CIP Security. The client
+changes a device only on an explicit call, and it treats every reply as untrusted. Put your devices in a protected
+network zone, and do not expose ports 44818 and 2222 to an office network or to the Internet. The project does not
+claim IEC 62443 compliance or certification.
+
+To report a vulnerability, read [SECURITY.md](SECURITY.md). To report a bug or ask for a feature, read
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Monindo protocol libraries
+
+Monindo publishes open-source Java libraries for building and industrial automation protocols. They share one
+design: Java 21 or later, no third-party runtime dependency in the core libraries, network writes refused by a server
+until the application allows them, and tests against independent third-party implementations.
+
+| Protocol | Shared layer | Client | Server | Other |
+|---|---|---|---|---|
+| BACnet | [bacnet-java-common](https://github.com/monindo/bacnet-java-common) | [bacnet-java-client](https://github.com/monindo/bacnet-java-client) | [bacnet-java-server](https://github.com/monindo/bacnet-java-server) | |
+| EtherNet/IP and CIP | [ethip-java-common](https://github.com/monindo/ethip-java-common) | [ethip-java-client](https://github.com/monindo/ethip-java-client) | [ethip-java-server](https://github.com/monindo/ethip-java-server) | |
+| Modbus | [modbus-java-common](https://github.com/monindo/modbus-java-common) | [modbus-java-client](https://github.com/monindo/modbus-java-client) | [modbus-java-server](https://github.com/monindo/modbus-java-server) | [modbus-java-serial](https://github.com/monindo/modbus-java-serial) (serial ports) |
+
+## Licence
+
+AGPL-3.0-only. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+EtherNet/IP and CIP are trademarks of ODVA, Inc. This project is not affiliated with or endorsed by ODVA and claims
+no conformance.

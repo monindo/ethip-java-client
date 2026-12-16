@@ -1,0 +1,8 @@
+ethip-java-client (com.monindo.protocol:ethip-client)
+Copyright (C) 2026 Arnaud Rolly
+Licensed under the GNU Affero General Public License, version 3 only (see LICENSE).
+
+This product contains no third-party code.
+
+EtherNet/IP and CIP are trademarks of ODVA, Inc. This project is not affiliated with or endorsed by ODVA and claims
+no conformance. No text of an ODVA specification is reproduced in this repository.
