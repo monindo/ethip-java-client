@@ -40,7 +40,11 @@ request: move long work to your own executor.
 
 ```java
 ExecutorService workers = Executors.newFixedThreadPool(4);
-EthipClient pooled = EthipClient.builder().originator(vendorId, serialNumber).callbackExecutor(workers).build();
+EthipClient pooled = EthipClient.builder()
+        .originator(vendorId, serialNumber)
+        .callbackExecutor(workers)
+        .anomalyReports(true)
+        .build();
 ```
 
 The client does not shut your executor down.

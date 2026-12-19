@@ -2,6 +2,7 @@ package com.monindo.protocol.ethip.client.docs;
 
 import com.monindo.protocol.ethip.docs.DocChecks;
 import java.io.IOException;
+import java.net.URISyntaxException;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -29,6 +30,7 @@ class DocsConsistencyTest {
             "docs/how-to/read-structures.md",
             "docs/how-to/run-io.md",
             "docs/how-to/troubleshoot.md",
+            "docs/how-to/report-a-protocol-anomaly.md",
             "docs/how-to/use-a-class3-connection.md",
             "docs/how-to/use-the-async-api.md",
             "docs/tutorials/first-io-connection.md",
@@ -80,6 +82,11 @@ class DocsConsistencyTest {
     }
 
     @Test
+    void changelogIsCurrent() throws IOException {
+        DocChecks.changelogIsCurrent();
+    }
+
+    @Test
     void securityStatusesAgreeAcrossDocuments() throws IOException {
         DocChecks.securityStatusesAgreeAcrossDocuments();
     }
@@ -89,5 +96,15 @@ class DocsConsistencyTest {
         DocChecks.agentsCommandsMatchTheBuild(List.of("`mvn -B install`", "`mvn -B verify -Psecurity-scan`",
                         "-Dtest=RequirementsCoverageTest -Dethip.regen=true", "-Dethip.kb.optional=true"),
                 List.of("src/test/java/com/monindo/protocol/ethip/client/docs/RequirementsCoverageTest.java"));
+    }
+
+    @Test
+    void javadocSnippetsAreTested() throws IOException {
+        DocChecks.javadocSnippetsAreTested();
+    }
+
+    @Test
+    void javadocLinkToCommonIsCurrent() throws IOException, URISyntaxException {
+        DocChecks.javadocLinkToCommonIsCurrent();
     }
 }

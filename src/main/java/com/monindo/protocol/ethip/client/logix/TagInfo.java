@@ -5,15 +5,29 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * One tag of a controller, from its Symbol object. The name comes from the network.
+ * One controller-scope tag, from the Symbol object of the controller. {@link LogixClient#listTags()} gives them.
+ * The name comes from the controller: treat it as untrusted text.
  *
- * @param name       tag name
- * @param instanceId Symbol instance id
- * @param symbolType symbol type word
+ * <p>The symbol type word holds the type of the tag:
+ * <ul>
+ * <li>bit 15: the tag is a structure ({@link #isStructure()});</li>
+ * <li>bits 13 and 14: the number of array dimensions, 0 to 3 ({@link #dimensions()});</li>
+ * <li>bit 12: a system tag;</li>
+ * <li>bits 0 to 11: the template id of a structure ({@link #templateId()}), or the type code of an elementary type
+ *     ({@link #type()}).</li>
+ * </ul>
+ *
+ * @param name       tag name, to use in a {@link com.monindo.protocol.ethip.TagName}
+ * @param instanceId Symbol instance id, to use in {@link SymbolInstance#of(long)}
+ * @param symbolType symbol type word, as the controller sent it
  */
 public record TagInfo(String name, long instanceId, int symbolType) {
 
-    /** Checks the fields. */
+    /**
+     * Checks the fields.
+     *
+     * @throws NullPointerException if a field is {@code null}
+     */
     public TagInfo {
         Objects.requireNonNull(name, "name");
     }
@@ -39,7 +53,7 @@ public record TagInfo(String name, long instanceId, int symbolType) {
     /**
      * Returns the template id of a structure tag.
      *
-     * @return the id, or empty for an atomic tag
+     * @return the id for {@link LogixClient#readTemplate(int)}, or empty for an atomic tag
      */
     public Optional<Integer> templateId() {
         return isStructure() ? Optional.of(symbolType & 0x0FFF) : Optional.empty();

@@ -15,6 +15,7 @@ import com.monindo.protocol.ethip.client.ClientLimits;
 import com.monindo.protocol.ethip.client.MessageChannel;
 import com.monindo.protocol.ethip.client.ServiceReply;
 import com.monindo.protocol.ethip.client.ServiceRequest;
+import com.monindo.protocol.ethip.client.internal.ReportingChannel;
 import com.monindo.protocol.ethip.codec.EPath;
 import com.monindo.protocol.ethip.codec.Octets;
 import com.monindo.protocol.ethip.codec.TagCodec;
@@ -26,12 +27,40 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Function;
 
 /**
- * The tag services of Logix controllers, over one {@link MessageChannel}. Read methods never change the
- * controller. Each write method changes it, and no write is ever sent again.
+ * The tag services of Logix controllers (ControlLogix, CompactLogix and compatible controllers), over one
+ * {@link MessageChannel}. Get one from
+ * {@link com.monindo.protocol.ethip.client.EthipClient#logix(com.monindo.protocol.ethip.client.EthipTarget)
+ * EthipClient.logix(EthipTarget)} for unconnected messages, or from
+ * {@link com.monindo.protocol.ethip.client.EthipClient#logix(MessageChannel) EthipClient.logix(MessageChannel)}
+ * for a {@link com.monindo.protocol.ethip.client.CipConnection}.
+ * {@snippet class=JavadocSnippetsTest region=tags}
  *
- * <p>Every number that a controller reports is checked against the bounds of the client.
+ * <h2>Values</h2>
+ * The client decodes the elementary types into {@link CipValue.Bool}, {@link CipValue.Integral} and
+ * {@link CipValue.Floating}. It keeps a structure as octets in a {@link CipValue.Structure}: read its
+ * {@link Template} to find the members. A value larger than one message is read with Read Tag Fragmented and
+ * written with Write Tag Fragmented. The client rebuilds at most {@link ClientLimits#reassemblyOctets()} octets.
+ *
+ * <h2>Errors</h2>
+ * The stages fail as the class description of {@link com.monindo.protocol.ethip.client.EthipClient} says. The
+ * controller refuses a request with a {@link com.monindo.protocol.ethip.CipException}. Frequent statuses:
+ * <ul>
+ * <li>0x04 (path segment error) or 0x05 (path destination unknown): the tag, the member or the element does not
+ *     exist;</li>
+ * <li>0xFF with extended status 0x2107: the type of the value is not the type of the tag;</li>
+ * <li>0x06 (partial transfer) never reaches the application: the client asks for the rest itself.</li>
+ * </ul>
+ *
+ * <h2>Writes</h2>
+ * The read and list methods never change the controller. Each write method changes it, and the client never sends
+ * a write again. A fragmented write is not atomic: when one fragment fails, the controller keeps the fragments that
+ * it already took.
+ *
+ * <p>The client checks every number that a controller reports against the bounds of the client. It is safe for use
+ * by many threads.
  */
 public final class LogixClient {
 
@@ -46,10 +75,12 @@ public final class LogixClient {
     private CipData lastToken;
 
     /**
-     * Creates a tag client. Applications normally get one from the EthipClient.
+     * Creates a tag client. Applications usually get one from
+     * {@link com.monindo.protocol.ethip.client.EthipClient#logix(com.monindo.protocol.ethip.client.EthipTarget)
+     * EthipClient.logix(EthipTarget)}: that one also adds the anomaly reports of the client.
      *
      * @param channel channel to the controller
-     * @param limits  bounds
+     * @param limits  bounds: the reassembly, tag list and template bounds apply
      */
     public LogixClient(MessageChannel channel, ClientLimits limits) {
         this.channel = Objects.requireNonNull(channel, "channel");
@@ -87,32 +118,37 @@ public final class LogixClient {
     // ---- read
 
     /**
-     * Reads one value.
+     * Reads one value with Read Tag: the whole tag, one element or one member.
      *
      * @param tag tag name, for example {@code Counter} or {@code Fans[1].Speed}
-     * @return the value
+     * @return the value: one element, or for a structure one {@link CipValue.Structure}
+     * @throws IllegalArgumentException if {@code tag} is not a valid tag name
      */
     public CompletionStage<TagValue> readTag(String tag) {
         return readTag(new TagName(tag), 1);
     }
 
     /**
-     * Reads array elements. A large value arrives in fragments.
+     * Reads array elements, from the element that the name gives. A large value arrives in fragments, which the client
+     * joins.
      *
-     * @param tag   tag or first element
+     * @param tag   tag or first element, for example {@code Levels[10]}
      * @param count number of elements, 1 to 65535
      * @return the elements; a structure read gives one value with the octets of all elements
+     * @throws IllegalArgumentException if {@code count} is out of range
      */
     public CompletionStage<TagValue> readTag(TagName tag, int count) {
         return read(new CipPath(tag.segments()), count);
     }
 
     /**
-     * Reads array elements of a tag addressed by its Symbol instance. A large value arrives in fragments.
+     * Reads array elements of a tag addressed by its Symbol instance. It behaves like
+     * {@link #readTag(TagName, int)}.
      *
      * @param tag   tag or first element
      * @param count number of elements, 1 to 65535
      * @return the elements; a structure read gives one value with the octets of all elements
+     * @throws IllegalArgumentException if {@code count} is out of range
      */
     public CompletionStage<TagValue> readTag(SymbolInstance tag, int count) {
         return read(new CipPath(tag.segments()), count);
@@ -122,9 +158,10 @@ public final class LogixClient {
         checkCount(count);
         CipData data = new Octets.Writer().u16(count).toData();
         return send(TagCodec.READ, path, data).thenCompose(reply -> {
-            Fragment first = fragment(reply);
+            Fragment first = decoded(TagCodec.READ, reply, LogixClient::fragment);
             if (reply.status().isSuccess()) {
-                return CompletableFuture.completedFuture(TagCodec.decodeValues(first.type(), first.data()));
+                return CompletableFuture.completedFuture(decoded(TagCodec.READ, reply,
+                        r -> TagCodec.decodeValues(first.type(), first.data())));
             }
             Octets.Writer received = new Octets.Writer().data(first.data());
             return readRest(path, count, first.type(), received, 1);
@@ -150,13 +187,16 @@ public final class LogixClient {
         }
         CipData data = new Octets.Writer().u16(count).u32(received.size()).toData();
         return send(TagCodec.READ_FRAGMENTED, path, data).thenCompose(reply -> {
-            Fragment next = fragment(reply);
-            if (!next.type().equals(type)) {
-                throw new MalformedMessageException("data type changed between fragments");
-            }
-            if (next.data().length() == 0 && !reply.status().isSuccess()) {
-                throw new MalformedMessageException("empty fragment");
-            }
+            Fragment next = decoded(TagCodec.READ_FRAGMENTED, reply, r -> {
+                Fragment f = fragment(r);
+                if (!f.type().equals(type)) {
+                    throw new MalformedMessageException("data type changed between fragments");
+                }
+                if (f.data().length() == 0 && !r.status().isSuccess()) {
+                    throw new MalformedMessageException("empty fragment");
+                }
+                return f;
+            });
             received.data(next.data());
             if (reply.status().isSuccess()) {
                 return CompletableFuture.completedFuture(TagCodec.decodeValues(type, received.toData()));
@@ -166,10 +206,13 @@ public final class LogixClient {
     }
 
     /**
-     * Reads several single values in as few Multiple Service Packets as they need.
+     * Reads several single values in as few Multiple Service Packets as they need: at most 20 tags in one packet, as
+     * many as fit in {@link MessageChannel#maxRequestOctets()}. The packets go one after the other. A value too large
+     * for its packet is read again alone.
      *
      * @param tags tag names
-     * @return one result for each tag, in order; a failed tag does not fail the others
+     * @return one result for each tag, in order; a tag that fails has its own status and does not fail the others.
+     *         The stage fails when a whole packet fails.
      */
     public CompletionStage<List<TagResult>> readTags(List<TagName> tags) {
         List<TagName> names = List.copyOf(tags);
@@ -221,9 +264,11 @@ public final class LogixClient {
 
     private CompletionStage<TagResult> result(TagName name, ServiceReply reply) {
         if (reply.status().isSuccess()) {
-            Fragment f = fragment(reply);
-            return CompletableFuture.completedFuture(new TagResult(name, reply.status(),
-                    Optional.of(TagCodec.decodeValues(f.type(), f.data()))));
+            TagValue value = decoded(TagCodec.READ, reply, r -> {
+                Fragment f = fragment(r);
+                return TagCodec.decodeValues(f.type(), f.data());
+            });
+            return CompletableFuture.completedFuture(new TagResult(name, reply.status(), Optional.of(value)));
         }
         if (reply.status().general() == CipStatus.PARTIAL_TRANSFER) {
             return readTag(name, 1).thenApply(v -> new TagResult(name, CipStatus.SUCCESS, Optional.of(v)));
@@ -234,20 +279,22 @@ public final class LogixClient {
     // ---- write
 
     /**
-     * Writes a value or array elements. This changes the controller. A value that does not fit in one message goes
-     * in fragments; if one fails, the controller keeps the fragments already written.
+     * Writes a value or array elements with Write Tag. <b>This changes the controller.</b> A value that does not fit
+     * in one message goes in fragments; when one fails, the controller keeps the fragments already written.
      *
      * @param tag   tag or first element
-     * @param value the values; their type must be the tag type
-     * @return completes when the controller has accepted the value
+     * @param value the values; their type must be the type of the tag
+     * @return completes when the controller has accepted the value; fails with
+     *         {@link com.monindo.protocol.ethip.CipException} when it refuses, for example 0xFF with extended status
+     *         0x2107 for another type. After a timeout, read the tag to know whether the controller took the value.
      */
     public CompletionStage<Void> writeTag(TagName tag, TagValue value) {
         return write(new CipPath(tag.segments()), value);
     }
 
     /**
-     * Writes a value or array elements of a tag addressed by its Symbol instance. This changes the controller. It
-     * behaves like {@link #writeTag(TagName, TagValue)}.
+     * Writes a value or array elements of a tag addressed by its Symbol instance. <b>This changes the
+     * controller.</b> It behaves like {@link #writeTag(TagName, TagValue)}.
      *
      * @param tag   tag or first element
      * @param value the values; their type must be the tag type
@@ -258,10 +305,11 @@ public final class LogixClient {
     }
 
     /**
-     * Writes structures from their octets. This changes the controller.
+     * Writes structures from their octets. <b>This changes the controller.</b> Read the structure first, change the
+     * members at the offsets of its {@link Template}, then write the octets back.
      *
      * @param tag   tag or first element
-     * @param value structure handle and the octets of all elements
+     * @param value structure handle and the octets of all elements; the handle must be the one of the tag
      * @param count number of structures in the octets
      * @return completes when the controller has accepted the value
      */
@@ -271,7 +319,8 @@ public final class LogixClient {
     }
 
     /**
-     * Writes structures from their octets to a tag addressed by its Symbol instance. This changes the controller.
+     * Writes structures from their octets to a tag addressed by its Symbol instance. <b>This changes the
+     * controller.</b> It behaves like {@link #writeStructures(TagName, CipValue.Structure, int)}.
      *
      * @param tag   tag or first element
      * @param value structure handle and the octets of all elements
@@ -323,7 +372,9 @@ public final class LogixClient {
     }
 
     /**
-     * Sets and clears bits of one tag with Read Modify Write. This changes the controller.
+     * Sets and clears bits of one tag with Read Modify Write. <b>This changes the controller.</b> The controller
+     * changes the bits in one step, so bits that the program or another client changes in between stay as they are.
+     * For example, {@code readModifyWrite(tag, CipType.DINT, 0b100, ~0b1L)} sets bit 2 and clears bit 0.
      *
      * @param tag     the tag
      * @param type    a type whose size is the mask size: SINT, INT, DINT or LINT for example
@@ -345,9 +396,13 @@ public final class LogixClient {
     // ---- tag list
 
     /**
-     * Reads the controller-scope tags. System tags, module tags and reserved types are left out.
+     * Reads the controller-scope tags, with the tags of user-defined structures. System tags, module tags (with a
+     * colon in their name) and reserved types are left out. The same as
+     * {@code listTags(StructureTags.USER_DEFINED)}.
      *
-     * @return the tags
+     * @return the tags, in the order of their instance numbers; fails with
+     *         {@link com.monindo.protocol.ethip.OverloadException} when the list is longer than
+     *         {@link ClientLimits#tagsPerBrowse()}
      */
     public CompletionStage<List<TagInfo>> listTags() {
         return listTags(StructureTags.USER_DEFINED);
@@ -358,7 +413,7 @@ public final class LogixClient {
      * and module tags are never in the list. For the tags of a program, use {@link #listProgramTags(String)}.
      *
      * @param structures which structure tags to keep
-     * @return the tags
+     * @return the tags, in the order of their instance numbers
      */
     public CompletionStage<List<TagInfo>> listTags(StructureTags structures) {
         Objects.requireNonNull(structures, "structures");
@@ -388,6 +443,7 @@ public final class LogixClient {
      *
      * @param program program name, without the {@code Program:} prefix
      * @return the tags
+     * @throws IllegalArgumentException if {@code program} is not a plain name
      */
     public CompletionStage<List<ProgramTag>> listProgramTags(String program) {
         return listProgramTags(program, StructureTags.USER_DEFINED);
@@ -399,6 +455,7 @@ public final class LogixClient {
      * @param program    program name, without the {@code Program:} prefix
      * @param structures which structure tags to keep
      * @return the tags
+     * @throws IllegalArgumentException if {@code program} is not a plain name
      */
     public CompletionStage<List<ProgramTag>> listProgramTags(String program, StructureTags structures) {
         Objects.requireNonNull(program, "program");
@@ -427,37 +484,41 @@ public final class LogixClient {
         segments.add(new CipPath.Logical(CipPath.LogicalType.CLASS, TagCodec.SYMBOL_CLASS));
         segments.add(new CipPath.Logical(CipPath.LogicalType.INSTANCE, start));
         CipData data = new Octets.Writer().u16(2).u16(1).u16(2).toData();
-        return send(TagCodec.INSTANCE_LIST, new CipPath(segments), data).thenCompose(reply -> {
-            boolean more = reply.status().general() == CipStatus.PARTIAL_TRANSFER;
-            if (!more) {
-                reply.requireSuccess();
+        return send(TagCodec.INSTANCE_LIST, new CipPath(segments), data).thenCompose(reply ->
+                decoded(TagCodec.INSTANCE_LIST, reply, r -> nextPage(scope, entry, start, found, pages, r)));
+    }
+
+    private <T> CompletionStage<List<T>> nextPage(List<CipPath.Segment> scope, SymbolEntry<T> entry, long start,
+            List<T> found, int pages, ServiceReply reply) {
+        boolean more = reply.status().general() == CipStatus.PARTIAL_TRANSFER;
+        if (!more) {
+            reply.requireSuccess();
+        }
+        Octets.Reader r = Octets.Reader.of(reply.data());
+        long last = start - 1;
+        while (r.remaining() > 0) {
+            long instance = r.u32();
+            String name = r.latin1(r.u16());
+            int type = r.u16();
+            if (instance <= last) {
+                throw new MalformedMessageException("tag list does not advance");
             }
-            Octets.Reader r = Octets.Reader.of(reply.data());
-            long last = start - 1;
-            while (r.remaining() > 0) {
-                long instance = r.u32();
-                String name = r.latin1(r.u16());
-                int type = r.u16();
-                if (instance <= last) {
-                    throw new MalformedMessageException("tag list does not advance");
-                }
-                last = instance;
-                entry.keep(name, instance, type).ifPresent(found::add);
-                if (found.size() > limits.tagsPerBrowse()) {
-                    throw new OverloadException("tag list larger than the bound; see ClientLimits tagsPerBrowse");
-                }
+            last = instance;
+            entry.keep(name, instance, type).ifPresent(found::add);
+            if (found.size() > limits.tagsPerBrowse()) {
+                throw new OverloadException("tag list larger than the bound; see ClientLimits tagsPerBrowse");
             }
-            if (!more) {
-                return CompletableFuture.completedFuture(List.copyOf(found));
-            }
-            if (last < start) {
-                throw new MalformedMessageException("empty page of the tag list");
-            }
-            if (last == 0xFFFF_FFFFL) {
-                throw new MalformedMessageException("tag list does not end");
-            }
-            return page(scope, entry, last + 1, found, pages + 1);
-        });
+        }
+        if (!more) {
+            return CompletableFuture.completedFuture(List.copyOf(found));
+        }
+        if (last < start) {
+            throw new MalformedMessageException("empty page of the tag list");
+        }
+        if (last == 0xFFFF_FFFFL) {
+            throw new MalformedMessageException("tag list does not end");
+        }
+        return page(scope, entry, last + 1, found, pages + 1);
     }
 
     private static boolean isListed(String name, int type, StructureTags structures) {
@@ -474,10 +535,13 @@ public final class LogixClient {
     // ---- templates
 
     /**
-     * Reads the definition of a structure. The result is kept; see {@link #changeToken()}.
+     * Reads the definition of a structure from its Template object. The client keeps the result, at most
+     * {@link ClientLimits#cachedTemplates()} of them, and gives it again without traffic. {@link #changeToken()}
+     * forgets them when the program changes.
      *
-     * @param id template id from {@link TagInfo#templateId()} or from a structure member
+     * @param id template id, 1 to 0xFFFF, from {@link TagInfo#templateId()} or from a {@link TemplateMember}
      * @return the definition
+     * @throws IllegalArgumentException if {@code id} is out of range
      */
     public CompletionStage<Template> readTemplate(int id) {
         if (id < 1 || id > 0xFFFF) {
@@ -493,18 +557,11 @@ public final class LogixClient {
                 new CipPath.Logical(CipPath.LogicalType.INSTANCE, id)));
         CipData attributes = new Octets.Writer().u16(4).u16(1).u16(2).u16(4).u16(5).toData();
         return send(ServiceCode.GET_ATTRIBUTE_LIST.value(), path, attributes).thenCompose(reply -> {
-            Octets.Reader r = Octets.Reader.of(reply.requireSuccess());
-            if (r.u16() != 4) {
-                throw new MalformedMessageException("template attributes missing");
-            }
-            long handle = attribute(r, 1, 2);
-            long members = attribute(r, 2, 2);
-            long words = attribute(r, 4, 4);
-            long size = attribute(r, 5, 4);
-            long length = words * 4 - 23;
-            if (length <= 0 || length > MAX_DEFINITION_OCTETS || members < 1 || members * 8 > length) {
-                throw new MalformedMessageException("template outside the bounds");
-            }
+            long[] header = decoded(ServiceCode.GET_ATTRIBUTE_LIST.value(), reply, LogixClient::templateHeader);
+            long handle = header[0];
+            long members = header[1];
+            long size = header[2];
+            long length = header[3];
             return definition(path, (int) length, new Octets.Writer(), 0).thenApply(octets -> {
                 Template t = decode(id, (int) handle, size, (int) members, octets);
                 synchronized (templates) {
@@ -513,6 +570,23 @@ public final class LogixClient {
                 return t;
             });
         });
+    }
+
+    /** Handle, member count, structure size and definition length, from the attributes of a template. */
+    private static long[] templateHeader(ServiceReply reply) {
+        Octets.Reader r = Octets.Reader.of(reply.requireSuccess());
+        if (r.u16() != 4) {
+            throw new MalformedMessageException("template attributes missing");
+        }
+        long handle = attribute(r, 1, 2);
+        long members = attribute(r, 2, 2);
+        long words = attribute(r, 4, 4);
+        long size = attribute(r, 5, 4);
+        long length = words * 4 - 23;
+        if (length <= 0 || length > MAX_DEFINITION_OCTETS || members < 1 || members * 8 > length) {
+            throw new MalformedMessageException("template outside the bounds");
+        }
+        return new long[] {handle, members, size, length};
     }
 
     private static long attribute(Octets.Reader r, int id, int size) {
@@ -534,9 +608,12 @@ public final class LogixClient {
             }
             received.data(reply.data());
             if (more && received.size() < length) {
-                if (reply.data().length() == 0) {
-                    throw new MalformedMessageException("empty template fragment");
-                }
+                decoded(TagCodec.READ, reply, r -> {
+                    if (r.data().length() == 0) {
+                        throw new MalformedMessageException("empty template fragment");
+                    }
+                    return r;
+                });
                 return definition(path, length, received, fragments + 1);
             }
             return CompletableFuture.completedFuture(received.toData());
@@ -578,9 +655,10 @@ public final class LogixClient {
 
     /**
      * Reads the change counters of the controller. When two tokens differ, the program changed: read the tag list
-     * again. This method then also forgets the templates it kept.
+     * again, because names, types and Symbol instances can have changed. When this method sees a new token, it also
+     * forgets the templates it kept.
      *
-     * @return an opaque value to compare with a later one
+     * @return an opaque value to compare with {@link CipData#equals(Object)} to a later one
      */
     public CompletionStage<CipData> changeToken() {
         CipPath path = new CipPath(List.of(new CipPath.Logical(CipPath.LogicalType.CLASS, TagCodec.CHANGE_CLASS),
@@ -600,6 +678,11 @@ public final class LogixClient {
 
     private CompletionStage<ServiceReply> send(int service, CipPath path, CipData data) {
         return channel.send(new ServiceRequest(new ServiceCode(service), path, data));
+    }
+
+    /** Decodes one reply; through a channel of a client with anomaly reports on, a failure gives a report. */
+    private <R> R decoded(int service, ServiceReply reply, Function<ServiceReply, R> decoder) {
+        return ReportingChannel.decode(channel, service, reply, decoder);
     }
 
     private static void checkCount(int count) {

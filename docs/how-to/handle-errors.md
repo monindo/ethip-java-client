@@ -52,7 +52,11 @@ The next request opens a new connection. You do not have to do anything else.
 The client can retry reads:
 
 ```java
-EthipClient retrying = EthipClient.builder().originator(vendorId, serialNumber).retries(2).build();
+EthipClient retrying = EthipClient.builder()
+        .originator(vendorId, serialNumber)
+        .retries(2)
+        .anomalyReports(true)
+        .build();
 ```
 
 It retries only services that read, after a timeout or a lost connection. It never retries a PCCC request. **It never retries a write.** After a write
@@ -65,6 +69,7 @@ malformed traffic.
 
 ```java
 EthipClient watched = EthipClient.builder()
+        .anomalyReports(true)
         .originator(vendorId, serialNumber)
         .diagnostics(event -> System.out.println(event.type() + " " + event.peer() + " " + event.detail()))
         .build();

@@ -30,7 +30,7 @@ Add the dependency to your project. Maven gets it from Maven Central:
 <dependency>
     <groupId>com.monindo.protocol</groupId>
     <artifactId>ethip-client</artifactId>
-    <version>0.1.1</version>
+    <version>0.1.2</version>
 </dependency>
 ```
 
@@ -41,6 +41,7 @@ import com.monindo.protocol.ethip.client.EthipClient;
 import com.monindo.protocol.ethip.client.EthipTarget;
 
 EthipClient client = EthipClient.builder()
+        .anomalyReports(true)
         .originator(vendorId, serialNumber)
         .build();
 client.connect();
@@ -53,6 +54,9 @@ Three words to know:
 - **Target**: the device that answers. `EthipTarget` holds its address and the route to it.
 - **Vendor id**: a number that ODVA gives to each maker of devices. `vendorId` is yours. `serialNumber` is any
   number that is unique among your applications. The library has no default for either.
+
+`anomalyReports(true)` asks the client to log a report line when a device does not follow the protocol. You can
+paste the line into an issue: see [report a protocol anomaly](../how-to/report-a-protocol-anomaly.md).
 
 `connect` starts the client. It does not open a socket yet. The first request does.
 

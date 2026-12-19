@@ -20,7 +20,12 @@ public record DataAddress(FileType type, int file, int element, OptionalInt bit)
     private static final Pattern SYNTAX =
             Pattern.compile("(ST|N|F|B|L)([0-9]{1,5}):([0-9]{1,5})(?:/([0-9]{1,2}))?");
 
-    /** Checks the ranges. */
+    /**
+     * Checks the ranges.
+     *
+     * @throws IllegalArgumentException if a number is out of range, or if the file type has no such bit
+     * @throws NullPointerException     if {@code type} or {@code bit} is {@code null}
+     */
     public DataAddress {
         Objects.requireNonNull(type, "type");
         Objects.requireNonNull(bit, "bit");
@@ -36,7 +41,8 @@ public record DataAddress(FileType type, int file, int element, OptionalInt bit)
     }
 
     /**
-     * Reads an address from its text.
+     * Reads an address from its text: the file letters, the file number, a colon, the element number, and for a bit
+     * a slash and the bit number.
      *
      * @param text for example {@code N7:0} or {@code B3:0/5}; upper case
      * @return the address

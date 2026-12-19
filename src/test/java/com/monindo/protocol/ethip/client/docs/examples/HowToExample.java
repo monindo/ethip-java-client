@@ -215,11 +215,16 @@ class HowToExample {
     }
 
     void retries() {
-        EthipClient retrying = EthipClient.builder().originator(vendorId, serialNumber).retries(2).build();
+        EthipClient retrying = EthipClient.builder()
+                .originator(vendorId, serialNumber)
+                .retries(2)
+                .anomalyReports(true)
+                .build();
     }
 
     void watch() {
         EthipClient watched = EthipClient.builder()
+                .anomalyReports(true)
                 .originator(vendorId, serialNumber)
                 .diagnostics(event -> System.out.println(event.type() + " " + event.peer() + " " + event.detail()))
                 .build();
@@ -254,13 +259,18 @@ class HowToExample {
 
     void pooled() {
         ExecutorService workers = Executors.newFixedThreadPool(4);
-        EthipClient pooled = EthipClient.builder().originator(vendorId, serialNumber).callbackExecutor(workers).build();
+        EthipClient pooled = EthipClient.builder()
+                .originator(vendorId, serialNumber)
+                .callbackExecutor(workers)
+                .anomalyReports(true)
+                .build();
     }
 
     // ---- read-and-write-tags.md
 
     void connect() {
         EthipClient client = EthipClient.builder()
+                .anomalyReports(true)
                 .originator(vendorId, serialNumber)
                 .build();
         client.connect();
@@ -310,6 +320,7 @@ class HowToExample {
 
     void connectPccc() {
         EthipClient client = EthipClient.builder()
+                .anomalyReports(true)
                 .originator(vendorId, serialNumber)
                 .build();
         client.connect();

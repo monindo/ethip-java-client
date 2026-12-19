@@ -31,6 +31,7 @@ This library is the client (originator) of a Java library for EtherNet/IP and CI
 | [how-to/handle-errors.md](how-to/handle-errors.md) | How-to guide | Exceptions, retries and diagnostics |
 | [how-to/use-the-async-api.md](how-to/use-the-async-api.md) | How-to guide | Stages, timeouts and threads |
 | [how-to/troubleshoot.md](how-to/troubleshoot.md) | How-to guide | Symptom, cause and fix |
+| [how-to/report-a-protocol-anomaly.md](how-to/report-a-protocol-anomaly.md) | How-to guide | Log a message that breaks the protocol and report it |
 
 ## Look up
 

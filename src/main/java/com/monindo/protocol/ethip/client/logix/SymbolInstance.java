@@ -19,7 +19,12 @@ import java.util.Objects;
  */
 public record SymbolInstance(long instanceId, List<CipPath.Segment> members) {
 
-    /** Checks the range and the segments. */
+    /**
+     * Checks the range and the segments.
+     *
+     * @throws IllegalArgumentException if {@code instanceId} is not 1 to 65535, or if a segment is not an element
+     *                                  index or a member name
+     */
     public SymbolInstance {
         if (instanceId < 1 || instanceId > 0xFFFF) {
             throw new IllegalArgumentException("symbol instance out of range: " + instanceId);
@@ -36,8 +41,9 @@ public record SymbolInstance(long instanceId, List<CipPath.Segment> members) {
     /**
      * Returns the address of a whole tag.
      *
-     * @param instanceId Symbol instance, 1 to 65535
+     * @param instanceId Symbol instance, 1 to 65535, from {@link TagInfo#instanceId()}
      * @return the address
+     * @throws IllegalArgumentException if {@code instanceId} is out of range
      */
     public static SymbolInstance of(long instanceId) {
         return new SymbolInstance(instanceId, List.of());
@@ -59,6 +65,7 @@ public record SymbolInstance(long instanceId, List<CipPath.Segment> members) {
      *
      * @param name member name, without a dot or an index
      * @return the longer address
+     * @throws IllegalArgumentException if {@code name} is not one plain member name
      */
     public SymbolInstance member(String name) {
         Objects.requireNonNull(name, "name");

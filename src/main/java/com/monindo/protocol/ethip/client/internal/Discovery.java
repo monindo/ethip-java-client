@@ -9,6 +9,7 @@ import com.monindo.protocol.ethip.codec.Encapsulation;
 import com.monindo.protocol.ethip.codec.IdentityItem;
 import com.monindo.protocol.ethip.codec.Octets;
 import com.monindo.protocol.ethip.diagnostics.DiagnosticEvent;
+import com.monindo.protocol.ethip.support.MessageRedaction;
 import com.monindo.protocol.ethip.transport.UdpSocket;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -29,6 +30,20 @@ public final class Discovery {
     private Discovery() {
     }
 
+    /**
+     * Sends one ListIdentity request and collects the replies until the window ends. A device that answers twice gives
+     * one entry. A reply after {@code maxEntries} devices is dropped and counted as {@code SECURITY_OVERLOAD}.
+     *
+     * @param <T>         the type of an entry
+     * @param core        the shared state of the client
+     * @param destination the unicast or broadcast address
+     * @param window      how long to collect the replies
+     * @param maxEntries  the most devices to keep
+     * @param random      random bits for the sender context; the low 16 bits are replaced
+     * @param entry       makes an entry from the address and the identity of a device
+     * @return the entries, when the window ends; {@link ConnectionClosedException} if the client is closed or the
+     *         socket fails
+     */
     public static <T> CompletableFuture<List<T>> run(Core core, InetSocketAddress destination, Duration window,
             int maxEntries, long random, BiFunction<InetSocketAddress, DeviceIdentity, T> entry) {
         CompletableFuture<List<T>> result = new CompletableFuture<>();
@@ -48,7 +63,8 @@ public final class Discovery {
         Map<InetSocketAddress, T> found = new LinkedHashMap<>();
         try {
             UdpSocket socket = UdpSocket.open(core.loop(), new InetSocketAddress("0.0.0.0", 0), true,
-                    (from, octets) -> {
+                    (from, octets) -> core.receive(from, () -> octets, MessageRedaction.Layer.ENCAPSULATION,
+                            "udp", true, () -> {
                         DeviceIdentity identity = read(core, from, octets, context);
                         if (identity == null) {
                             return;
@@ -60,7 +76,7 @@ public final class Discovery {
                         }
                         core.diagnostics().count(DiagnosticEvent.Type.DISCOVERY);
                         found.put(from, entry.apply(from, identity));
-                    });
+                    }));
             socket.send(Encapsulation.request(Encapsulation.LIST_IDENTITY, 0, context, CipData.empty()).encode(),
                     destination);
             core.loop().schedule(window, () -> {

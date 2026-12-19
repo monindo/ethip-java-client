@@ -16,6 +16,7 @@ import com.monindo.protocol.ethip.ServiceCode;
 import com.monindo.protocol.ethip.client.internal.Core;
 import com.monindo.protocol.ethip.client.internal.Discovery;
 import com.monindo.protocol.ethip.client.internal.IoEngine;
+import com.monindo.protocol.ethip.client.internal.ReportingChannel;
 import com.monindo.protocol.ethip.client.internal.Session;
 import com.monindo.protocol.ethip.client.logix.LogixClient;
 import com.monindo.protocol.ethip.client.pccc.PcccClient;
@@ -30,8 +31,10 @@ import com.monindo.protocol.ethip.codec.Octets;
 import com.monindo.protocol.ethip.diagnostics.DiagnosticEvent;
 import com.monindo.protocol.ethip.diagnostics.DiagnosticListener;
 import com.monindo.protocol.ethip.diagnostics.Statistics;
+import com.monindo.protocol.ethip.support.AnomalyReports;
 import com.monindo.protocol.ethip.support.Diagnostics;
 import com.monindo.protocol.ethip.transport.EventLoop;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.security.SecureRandom;
 import java.time.Duration;
@@ -51,16 +54,78 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
- * An EtherNet/IP originator. It is safe for use by many threads. Call {@link #connect()} first and
- * {@link #close()} at the end. It never writes to a device unless the application calls a method that writes.
+ * An EtherNet/IP originator: the client that sends requests to devices. One client talks to at most
+ * {@link #MAX_TARGETS} devices, with one TCP connection and one session to each device.
  *
- * <p>EtherNet/IP does not authenticate devices. Use it on a network that only trusted devices reach.
+ * <h2>Life cycle</h2>
+ * <ol>
+ * <li>{@link #builder()} starts the configuration, and {@link Builder#build()} creates the client.</li>
+ * <li>{@link #connect()} starts the threads of the client. It opens no socket: the first request to a device opens
+ *     the TCP connection and the session to that device.</li>
+ * <li>The other methods send requests. Each one returns a {@link CompletionStage} at once.</li>
+ * <li>{@link #close()} ends every session and fails the requests that wait. Use a try-with-resources
+ *     statement.</li>
+ * </ol>
+ * {@snippet class=JavadocSnippetsTest region=quick-start}
+ *
+ * <h2>Configuration</h2>
+ * The builder sets the identity of the client, the bounds, the retries of reads, the executor of the callbacks and
+ * the diagnostics. Every setting has a safe default, except the originator identity, which connections and PCCC
+ * need.
+ * {@snippet class=JavadocSnippetsTest region=configure}
+ *
+ * <h2>Results and errors</h2>
+ * <table class="striped">
+ * <caption>Why a returned stage fails</caption>
+ * <thead>
+ * <tr><th scope="col">Exception</th><th scope="col">Cause</th></tr>
+ * </thead>
+ * <tbody>
+ * <tr><th scope="row">{@link CipException}</th><td>The device refused the request. A method that returns a
+ *     {@link ServiceReply} gives the status in the reply instead.</td></tr>
+ * <tr><th scope="row">{@link EthipTimeoutException}</th><td>No answer before the
+ *     {@linkplain ClientLimits#requestTimeout() request timeout}. The time counts from the call, so it includes
+ *     the connection set-up and the wait in the queue.</td></tr>
+ * <tr><th scope="row">{@link ConnectionClosedException}</th><td>The TCP connection did not open or ended, or the
+ *     client was closed.</td></tr>
+ * <tr><th scope="row">{@link OverloadException}</th><td>Too many requests wait for one device
+ *     ({@link ClientLimits#queuedRequestsPerConnection()}).</td></tr>
+ * <tr><th scope="row">{@link MalformedMessageException}</th><td>The reply does not follow the protocol or is
+ *     over a bound.</td></tr>
+ * <tr><th scope="row">{@link com.monindo.protocol.ethip.EncapsulationException}</th><td>The device refused the
+ *     encapsulated message.</td></tr>
+ * </tbody>
+ * </table>
+ *
+ * <p>Some failures come at once, before any traffic: {@link IllegalStateException} before {@link #connect()} or
+ * without the originator identity that a method needs, {@link IllegalArgumentException} for a value out of range,
+ * and {@link OverloadException} for a new device when the client already talks to {@link #MAX_TARGETS}
+ * devices. After {@link #close()}, a new request fails with {@link ConnectionClosedException}.
+ *
+ * <h2>Threads</h2>
+ * The client is safe for use by many threads. The returned stages complete, and the listeners run, on the callback
+ * executor: one thread of the client, unless {@link Builder#callbackExecutor(Executor)} gives another one. Do not
+ * block in a callback: a {@code join()} there waits for a stage that the same thread must complete, so it never
+ * returns.
+ * {@snippet class=JavadocSnippetsTest region=async}
+ *
+ * <h2>Writes and retries</h2>
+ * The client changes a device only in the methods that say so: {@link #setAttribute setAttribute},
+ * {@link #send send} with a service that changes the device, {@link #openIo openIo}, and the write methods of the
+ * tag clients. With {@link Builder#retries(int)}, the client sends a read again after a timeout or a lost connection.
+ * It never sends a write again.
+ *
+ * <p>EtherNet/IP does not authenticate devices. Use the client on a network that only trusted devices can reach.
  */
 public final class EthipClient implements AutoCloseable {
 
-    /** Largest number of devices that one client talks to. */
+    /**
+     * Largest number of devices that one client talks to. A request to one more device throws
+     * {@link OverloadException}. Use a second client to talk to more devices.
+     */
     public static final int MAX_TARGETS = 64;
     private static final int UNCONNECTED_OCTETS = 504;
     private static final int SMALL_CONNECTION = 511;
@@ -72,12 +137,15 @@ public final class EthipClient implements AutoCloseable {
     private static final int CONNECTION_FAILURE = 0x01;
     private static final int DUPLICATE_CONNECTION = 0x0100;
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final int MAX_IDENTITIES = 256;
 
     private final Builder config;
     private final AtomicInteger serials = new AtomicInteger(RANDOM.nextInt(0x10000));
     private final Map<InetSocketAddress, Session> sessions = new ConcurrentHashMap<>();
     private final Map<EthipTarget, LogixClient> logix = new ConcurrentHashMap<>();
     private final Map<EthipTarget, PcccClient> pccc = new ConcurrentHashMap<>();
+    /** What ListIdentity told of each device, for the anomaly reports. */
+    private final Map<InetAddress, AnomalyReports.PeerIdentity> identities = new ConcurrentHashMap<>();
     private volatile Core core;
     private ExecutorService ownCallbacks;
     private Diagnostics diagnostics;
@@ -89,15 +157,18 @@ public final class EthipClient implements AutoCloseable {
     }
 
     /**
-     * Starts a configuration.
+     * Starts the configuration of a client.
      *
-     * @return the builder
+     * @return a builder with the default settings
      */
     public static Builder builder() {
         return new Builder();
     }
 
-    /** The configuration of a client. */
+    /**
+     * The configuration of a client. Each setter checks its value at once. {@link #build()} can be called more than
+     * once: each client gets a copy of the configuration.
+     */
     public static final class Builder {
 
         private int vendorId = -1;
@@ -105,6 +176,7 @@ public final class EthipClient implements AutoCloseable {
         private ClientLimits limits = ClientLimits.defaults();
         private int retries;
         private boolean lenientReplies;
+        private boolean anomalyReports;
         private int ioLocalPort = IO_PORT;
         private int ioRemotePort = IO_PORT;
         private Executor callbacks;
@@ -120,6 +192,7 @@ public final class EthipClient implements AutoCloseable {
             limits = other.limits;
             retries = other.retries;
             lenientReplies = other.lenientReplies;
+            anomalyReports = other.anomalyReports;
             ioLocalPort = other.ioLocalPort;
             ioRemotePort = other.ioRemotePort;
             callbacks = other.callbacks;
@@ -127,12 +200,15 @@ public final class EthipClient implements AutoCloseable {
         }
 
         /**
-         * Sets the identity that names this originator in CIP connections and PCCC requests. It is needed to open
-         * a connection and to get a PCCC client.
+         * Sets the identity that names this originator in CIP connections and PCCC requests. A device uses it to
+         * tell the connections of two originators apart. {@link #openConnection openConnection},
+         * {@link #openIo openIo} and {@link #pccc(EthipTarget)} need it; without it they throw
+         * {@link IllegalStateException}.
          *
-         * @param vendor the vendor id of the application, assigned by ODVA
-         * @param serial a serial number that is unique for this vendor id
+         * @param vendor the vendor id of the application, assigned by ODVA, 0 to 0xFFFF
+         * @param serial a serial number that is unique for this vendor id, 0 to 0xFFFF_FFFF
          * @return this builder
+         * @throws IllegalArgumentException if a value is out of range
          */
         public Builder originator(int vendor, long serial) {
             if (vendor < 0 || vendor > 0xFFFF || serial < 0 || serial > 0xFFFF_FFFFL) {
@@ -144,7 +220,7 @@ public final class EthipClient implements AutoCloseable {
         }
 
         /**
-         * Replaces all bounds.
+         * Replaces all bounds. The default is {@link ClientLimits#defaults()}.
          *
          * @param newLimits the bounds
          * @return this builder
@@ -155,10 +231,16 @@ public final class EthipClient implements AutoCloseable {
         }
 
         /**
-         * Sets how often a read is sent again after a timeout or a lost connection. Writes are never sent again.
+         * Sets how often the client sends a read again after a timeout or a lost connection.
+         *
+         * <p>It applies to the unconnected requests of the services that only read: Get_Attributes_All,
+         * Get_Attribute_List, Get_Attribute_Single, Read Tag, Read Tag Fragmented and Get_Instance_Attribute_List.
+         * The client never sends again another service, a PCCC command, or a request over a {@link CipConnection}.
+         * A write is never sent again.
          *
          * @param count 0 to 5, default 0
          * @return this builder
+         * @throws IllegalArgumentException if {@code count} is not 0 to 5
          */
         public Builder retries(int count) {
             if (count < 0 || count > 5) {
@@ -173,11 +255,28 @@ public final class EthipClient implements AutoCloseable {
          * replies does not follow the protocol, and the client refuses them by default. Set this only for a device
          * that you know and that you cannot correct. The reply must still match the request.
          *
+         * <p>When the client refuses such a reply, the request fails with {@link MalformedMessageException}, and the
+         * message names this setting.
+         *
          * @param accept true to accept these replies, default false
          * @return this builder
          */
         public Builder acceptRepliesWithoutReplyBit(boolean accept) {
             this.lenientReplies = accept;
+            return this;
+        }
+
+        /**
+         * Logs a report when a device sends a message that does not follow the protocol. Each report is one WARNING
+         * line on the {@link System.Logger} named {@code com.monindo.protocol.ethip.anomaly}: a link to open an
+         * issue, then the report as JSON. The report holds the message, with IP addresses, tag names and process data
+         * removed. The client never sends a report: you read the line and you open the issue.
+         *
+         * @param enabled true to log the reports, default false
+         * @return this builder
+         */
+        public Builder anomalyReports(boolean enabled) {
+            this.anomalyReports = enabled;
             return this;
         }
 
@@ -189,8 +288,12 @@ public final class EthipClient implements AutoCloseable {
         }
 
         /**
-         * Sets the executor that completes the returned stages and runs the listener. The client does not shut it
-         * down. Without one, the client uses its own thread.
+         * Sets the executor that completes the returned stages and runs the listeners. Without one, the client uses
+         * one thread of its own, which {@link #close()} stops. The client does not shut down an executor that you
+         * give.
+         *
+         * <p>Give an executor with several threads when the callbacks do long work. Do not block in a callback in
+         * any case.
          *
          * @param executor the executor
          * @return this builder
@@ -201,9 +304,10 @@ public final class EthipClient implements AutoCloseable {
         }
 
         /**
-         * Sets the receiver of diagnostic events.
+         * Sets the receiver of the diagnostic events. The default listener does nothing; the counters of
+         * {@link EthipClient#statistics()} count the events in any case.
          *
-         * @param diagnosticListener the listener
+         * @param diagnosticListener the listener; it runs on the callback executor
          * @return this builder
          */
         public Builder diagnostics(DiagnosticListener diagnosticListener) {
@@ -212,16 +316,21 @@ public final class EthipClient implements AutoCloseable {
         }
 
         /**
-         * Creates the client.
+         * Creates a client with a copy of this configuration.
          *
-         * @return a client that is not connected yet
+         * @return a client that is not connected yet: call {@link EthipClient#connect()}
          */
         public EthipClient build() {
             return new EthipClient(new Builder(this));
         }
     }
 
-    /** Starts the client. No socket opens before the first request. */
+    /**
+     * Starts the client: its network thread, and its callback thread when no executor was given. No socket opens
+     * before the first request. A second call does nothing.
+     *
+     * @throws IllegalStateException if the client is closed
+     */
     public synchronized void connect() {
         if (closed) {
             throw new IllegalStateException("client closed");
@@ -236,13 +345,25 @@ public final class EthipClient implements AutoCloseable {
             callbacks = ownCallbacks;
         }
         diagnostics = new Diagnostics(config.listener, callbacks);
+        AnomalyReports anomalies = null;
+        if (config.anomalyReports) {
+            anomalies = new AnomalyReports("client", callbacks, AnomalyReports.systemLogger(),
+                    Map.of("acceptRepliesWithoutReplyBit", config.lenientReplies), System::nanoTime);
+            anomalies.library("ethip-client", EthipClient.class);
+            anomalies.identities(peer -> identities.get(peer.getAddress()));
+            diagnostics.reporter(anomalies::reported);
+        }
         core = new Core(EventLoop.start("ethip-client-io", diagnostics), diagnostics, callbacks,
                 config.limits.requestTimeout(), config.limits.requestsInFlightPerConnection(),
-                config.limits.queuedRequestsPerConnection());
+                config.limits.queuedRequestsPerConnection(), anomalies);
         io = new IoEngine(core, config.ioLocalPort, config.ioRemotePort);
     }
 
-    /** Ends every session and fails every request that waits. It does not send Forward_Close. */
+    /**
+     * Ends every session, stops every I/O connection and fails every request that waits with
+     * {@link ConnectionClosedException}. It does not send Forward_Close: close the connections first when the
+     * device must free them at once. A second call does nothing. A closed client cannot connect again.
+     */
     @Override
     public synchronized void close() {
         if (closed) {
@@ -266,9 +387,9 @@ public final class EthipClient implements AutoCloseable {
     }
 
     /**
-     * Returns the event counters.
+     * Returns the number of diagnostic events of each type since {@link #connect()}.
      *
-     * @return a snapshot
+     * @return a snapshot; all counts are 0 before {@link #connect()}
      */
     public synchronized Statistics statistics() {
         return diagnostics == null ? new Statistics(Map.of()) : diagnostics.statistics();
@@ -297,10 +418,11 @@ public final class EthipClient implements AutoCloseable {
     // ---- requests
 
     /**
-     * Returns the channel that sends unconnected requests to a target.
+     * Returns the channel that sends unconnected requests to a target. Use it with
+     * {@link MessageChannel#sendAll(List)}, or to give the target to code that takes a {@link MessageChannel}.
      *
      * @param target device and route
-     * @return the channel
+     * @return the channel; its requests behave as those of {@link #send(EthipTarget, ServiceRequest)}
      */
     public MessageChannel channel(EthipTarget target) {
         Objects.requireNonNull(target, "target");
@@ -323,11 +445,18 @@ public final class EthipClient implements AutoCloseable {
     }
 
     /**
-     * Sends one unconnected request, through the route of the target.
+     * Sends one unconnected request, through the route of the target. Use it for a service that the other methods
+     * do not offer.
+     * {@snippet class=JavadocSnippetsTest region=send}
+     *
+     * <p>The service decides whether the request changes the device. The client sends a request again only for the
+     * services that read (see {@link Builder#retries(int)}).
      *
      * @param target  device and route
      * @param request the request; it can change the state of the device
-     * @return the reply, whatever its CIP status
+     * @return the reply, whatever its CIP status: a refusal does not fail the stage. The stage fails for the other
+     *         causes in the class description.
+     * @throws IllegalStateException before {@link #connect()}
      */
     public CompletionStage<ServiceReply> send(EthipTarget target, ServiceRequest request) {
         CipData message = MessageRouter.request(request.service().value(), request.path(), request.data());
@@ -377,10 +506,12 @@ public final class EthipClient implements AutoCloseable {
     }
 
     /**
-     * Reads the identity of a target with ListIdentity on TCP.
+     * Reads the identity of a device with ListIdentity, on its TCP connection. With the anomaly reports on, the
+     * client keeps the identity to name the device in a report.
      *
      * @param target the device; its route is not used
-     * @return the identity that the device announces
+     * @return the identity that the device announces; it is not authenticated
+     * @throws IllegalStateException before {@link #connect()}
      */
     public CompletionStage<DeviceIdentity> identify(EthipTarget target) {
         return session(target).submit(Encapsulation.LIST_IDENTITY, CipData::empty, (reply, context) -> {
@@ -389,7 +520,9 @@ public final class EthipClient implements AutoCloseable {
             }
             for (Cpf.Item item : Cpf.decode(Octets.Reader.of(reply.data()))) {
                 if (item.type() == Cpf.LIST_IDENTITY) {
-                    return IdentityItem.decode(item.data()).identity();
+                    DeviceIdentity identity = IdentityItem.decode(item.data()).identity();
+                    remember(target.address(), identity);
+                    return identity;
                 }
             }
             throw new MalformedMessageException("no identity item");
@@ -397,11 +530,15 @@ public final class EthipClient implements AutoCloseable {
     }
 
     /**
-     * Sends ListIdentity on UDP and collects the replies. Any host on the network can answer.
+     * Sends ListIdentity on UDP and collects the replies during a time window. Any host on the network can answer,
+     * and can answer anything: treat every field as untrusted.
+     * {@snippet class=JavadocSnippetsTest region=discover}
      *
-     * @param destination a device or a broadcast address
-     * @param window      how long to collect, at most one minute
-     * @return the devices that answered, at most the discovery bound of the limits
+     * @param destination a device, or a broadcast address with {@link EthipTarget#DEFAULT_PORT}
+     * @param window      how long to collect, more than 0 and at most one minute
+     * @return the devices that answered, after the window; at most {@link ClientLimits#discoveryEntries()}
+     * @throws IllegalArgumentException if {@code window} is out of range
+     * @throws IllegalStateException    before {@link #connect()}
      */
     public CompletionStage<List<DiscoveredDevice>> discover(InetSocketAddress destination, Duration window) {
         Objects.requireNonNull(destination, "destination");
@@ -409,17 +546,32 @@ public final class EthipClient implements AutoCloseable {
             throw new IllegalArgumentException("window out of range");
         }
         return Discovery.run(core(), destination, window, config.limits.discoveryEntries(),
-                RANDOM.nextLong(), (source, identity) -> new DiscoveredDevice(source, identity));
+                RANDOM.nextLong(), (source, identity) -> {
+                    remember(source, identity);
+                    return new DiscoveredDevice(source, identity);
+                });
+    }
+
+    /** Keeps the identity of a device for the anomaly reports, when they are on. */
+    private void remember(InetSocketAddress device, DeviceIdentity identity) {
+        Core c = core;
+        if (c != null && c.anomalies() != null
+                && (identities.size() < MAX_IDENTITIES || identities.containsKey(device.getAddress()))) {
+            identities.put(device.getAddress(), AnomalyReports.PeerIdentity.of(identity));
+        }
     }
 
     /**
      * Reads one attribute with Get_Attribute_Single.
+     * {@snippet class=JavadocSnippetsTest region=attributes}
      *
      * @param target    device and route
      * @param cls       class id
      * @param instance  instance id
      * @param attribute attribute id
-     * @return the value; fails with {@link CipException} when the device refuses
+     * @return the value, as the octets that the device sent; fails with {@link CipException} when the device
+     *         refuses, for example 0x14 when the attribute does not exist
+     * @throws IllegalStateException before {@link #connect()}
      */
     public CompletionStage<CipData> getAttribute(EthipTarget target, ClassId cls, InstanceId instance,
             AttributeId attribute) {
@@ -428,12 +580,14 @@ public final class EthipClient implements AutoCloseable {
     }
 
     /**
-     * Reads all attributes with Get_Attributes_All.
+     * Reads all the attributes of an instance with Get_Attributes_All. The object defines which attributes the
+     * reply holds and in which order.
      *
      * @param target   device and route
      * @param cls      class id
      * @param instance instance id
-     * @return the values as one run of octets
+     * @return the values as one run of octets; fails with {@link CipException} when the device refuses
+     * @throws IllegalStateException before {@link #connect()}
      */
     public CompletionStage<CipData> getAllAttributes(EthipTarget target, ClassId cls, InstanceId instance) {
         return send(target, new ServiceRequest(ServiceCode.GET_ATTRIBUTES_ALL, CipPath.of(cls, instance),
@@ -441,14 +595,18 @@ public final class EthipClient implements AutoCloseable {
     }
 
     /**
-     * Writes one attribute with Set_Attribute_Single. This changes the device.
+     * Writes one attribute with Set_Attribute_Single. <b>This changes the device.</b> The client never sends it
+     * again.
      *
      * @param target    device and route
      * @param cls       class id
      * @param instance  instance id
      * @param attribute attribute id
-     * @param value     the new value
-     * @return completes when the device has accepted the value
+     * @param value     the new value, in the octets of the attribute type
+     * @return completes when the device has accepted the value; fails with {@link CipException} when the device
+     *         refuses, for example 0x0E when the attribute is read-only. After a timeout, read the attribute to know
+     *         whether the device took the value.
+     * @throws IllegalStateException before {@link #connect()}
      */
     public CompletionStage<Void> setAttribute(EthipTarget target, ClassId cls, InstanceId instance,
             AttributeId attribute, CipData value) {
@@ -460,13 +618,17 @@ public final class EthipClient implements AutoCloseable {
     }
 
     /**
-     * Reads several attributes with one Get_Attribute_List.
+     * Reads several attributes of one instance with one Get_Attribute_List. The reply does not give the size of each
+     * value, so each {@link AttributeSpec} gives it.
      *
      * @param target     device and route
      * @param cls        class id
      * @param instance   instance id
-     * @param attributes attributes with their value sizes
-     * @return one result for each attribute, in request order
+     * @param attributes attributes with their value sizes, in the order to read them
+     * @return one result for each attribute, in request order; an attribute that fails has its own status and does
+     *         not fail the others. The stage fails with {@link MalformedMessageException} when the reply does not
+     *         match the sizes.
+     * @throws IllegalStateException before {@link #connect()}
      */
     public CompletionStage<List<AttributeResult>> getAttributeList(EthipTarget target, ClassId cls,
             InstanceId instance, List<AttributeSpec> attributes) {
@@ -475,37 +637,48 @@ public final class EthipClient implements AutoCloseable {
         specs.forEach(s -> w.u16((int) s.attribute().value()));
         ServiceRequest request = new ServiceRequest(ServiceCode.GET_ATTRIBUTE_LIST, CipPath.of(cls, instance),
                 w.toData());
-        return send(target, request).thenApply(reply -> {
-            // 0x0A, attribute list error, still carries one status for each attribute.
-            if (!reply.status().isSuccess() && reply.status().general() != 0x0A) {
-                throw new CipException(reply.status());
+        return send(target, request).thenApply(reply -> decoded(target.address(), ServiceCode.GET_ATTRIBUTE_LIST,
+                reply, x -> attributes(specs, x)));
+    }
+
+    private static List<AttributeResult> attributes(List<AttributeSpec> specs, ServiceReply reply) {
+        // 0x0A, attribute list error, still carries one status for each attribute.
+        if (!reply.status().isSuccess() && reply.status().general() != 0x0A) {
+            throw new CipException(reply.status());
+        }
+        Octets.Reader r = Octets.Reader.of(reply.data());
+        if (r.u16() != specs.size()) {
+            throw new MalformedMessageException("attribute count differs");
+        }
+        List<AttributeResult> out = new ArrayList<>();
+        for (AttributeSpec s : specs) {
+            if (r.u16() != s.attribute().value()) {
+                throw new MalformedMessageException("attribute order differs");
             }
-            Octets.Reader r = Octets.Reader.of(reply.data());
-            if (r.u16() != specs.size()) {
-                throw new MalformedMessageException("attribute count differs");
-            }
-            List<AttributeResult> out = new ArrayList<>();
-            for (AttributeSpec s : specs) {
-                if (r.u16() != s.attribute().value()) {
-                    throw new MalformedMessageException("attribute order differs");
-                }
-                int status = r.u16();
-                out.add(new AttributeResult(s.attribute(), status, status == 0 ? r.data(s.size()) : CipData.empty()));
-            }
-            r.end();
-            return out;
-        });
+            int status = r.u16();
+            out.add(new AttributeResult(s.attribute(), status, status == 0 ? r.data(s.size()) : CipData.empty()));
+        }
+        r.end();
+        return out;
     }
 
     // ---- connections
 
     /**
-     * Opens a class 3 connection to the Message Router. A device that refuses Large_Forward_Open gets a
-     * Forward_Open with 504 octets.
+     * Opens a class 3 connection to the Message Router of a device, with Forward_Open or Large_Forward_Open. The
+     * device keeps resources for the connection until it is closed or times out.
+     * {@snippet class=JavadocSnippetsTest region=connection}
+     *
+     * <p>Above 511 octets, the client asks for a large connection. When the device does not support
+     * Large_Forward_Open, the client opens a connection of 504 octets instead. When the device reports a duplicate
+     * connection and the options give no serial number, the client tries once more with a new serial number.
      *
      * @param target  device and route
      * @param options connection parameters
-     * @return the connection; fails with {@link CipException} when the device refuses
+     * @return the connection; fails with {@link CipException} when the device refuses. When an electronic key does
+     *         not match, the message of the exception says which part differs.
+     * @throws IllegalStateException before {@link #connect()}, or without
+     *                               {@link Builder#originator(int, long) originator}
      */
     public CompletionStage<CipConnection> openConnection(EthipTarget target, ConnectionOptions options) {
         Objects.requireNonNull(options, "options");
@@ -547,10 +720,13 @@ public final class EthipClient implements AutoCloseable {
         return sent.thenCompose(reply -> {
             CipStatus status = reply.status();
             if (status.isSuccess()) {
-                ConnectionManager.Opened opened = ConnectionManager.decodeOpened(reply.data());
-                if (!opened.triad().equals(triad) || opened.toConnectionId() != toId) {
-                    throw new MalformedMessageException("Forward_Open reply names another connection");
-                }
+                ConnectionManager.Opened opened = decoded(session.address(), new ServiceCode(service), reply, x -> {
+                    ConnectionManager.Opened o = ConnectionManager.decodeOpened(x.data());
+                    if (!o.triad().equals(triad) || o.toConnectionId() != toId) {
+                        throw new MalformedMessageException("Forward_Open reply names another connection");
+                    }
+                    return o;
+                });
                 return CompletableFuture.completedFuture(
                         new CipConnection(this, session, generation[0], opened, path, options.size()));
             }
@@ -564,6 +740,13 @@ public final class EthipClient implements AutoCloseable {
             throw new CompletionException(KeyRefusal.of(status, options.key(), "ConnectionOptions.withKey", sink(),
                     session.peer()));
         }).exceptionallyCompose(f -> CompletableFuture.failedFuture(unwrap(f)));
+    }
+
+    /** Decodes the data of one reply; with anomaly reports on, a reply that does not decode gives a report. */
+    private <R> R decoded(InetSocketAddress peer, ServiceCode service, ServiceReply reply,
+            Function<ServiceReply, R> decoder) {
+        Core c = core;
+        return ReportingChannel.decode(c == null ? null : c.anomalies(), peer, service.value(), reply, decoder);
     }
 
     private static Throwable unwrap(Throwable f) {
@@ -615,13 +798,23 @@ public final class EthipClient implements AutoCloseable {
     }
 
     /**
-     * Opens an I/O (class 1) connection to the Assembly object of a device and starts the cyclic exchange on UDP
-     * port 2222. The connection starts in idle. An exclusive-owner connection takes over the outputs of the device.
+     * Opens an I/O (class 1) connection to the Assembly object of a device, and starts the cyclic exchange on UDP
+     * port 2222. <b>This changes the device</b>: an exclusive-owner connection takes over its outputs, and the
+     * configuration data of the options goes to the device.
+     * {@snippet class=JavadocSnippetsTest region=io}
+     *
+     * <p>The connection starts in idle, with outputs of zeros: the device does not apply them before
+     * {@link IoConnection#run(boolean)}. When the device stops sending for the timeout of the connection, the
+     * client ends the connection and calls {@link IoListener#ended(String)}.
      *
      * @param target   device and route
      * @param options  connection points, sizes and timing
-     * @param listener receives the input data and the end of the connection
-     * @return the connection; fails with {@link CipException} when the device refuses
+     * @param listener receives the input data and the end of the connection, on the callback executor
+     * @return the connection, once the device has accepted it; fails with {@link CipException} when the device
+     *         refuses, with the reason in the extended status, and with {@link ConnectionClosedException} when
+     *         the client cannot open its UDP port
+     * @throws IllegalStateException before {@link #connect()}, or without
+     *                               {@link Builder#originator(int, long) originator}
      */
     public CompletionStage<IoConnection> openIo(EthipTarget target, IoOptions options, IoListener listener) {
         Objects.requireNonNull(target, "target");
@@ -692,11 +885,13 @@ public final class EthipClient implements AutoCloseable {
     // ---- Logix
 
     /**
-     * Returns the Logix tag client of a controller, over unconnected messages. The same instance is returned for
-     * the same target.
+     * Returns the Logix tag client of a controller, over unconnected messages. The same target always gives the same
+     * instance, which keeps the structure templates that it read.
      *
-     * @param target controller and route
+     * @param target controller and route, for example {@link EthipTarget#logix(String, int)}
      * @return the tag client
+     * @throws IllegalStateException before {@link #connect()}
+     * @throws OverloadException     when the client already has {@link #MAX_TARGETS} tag clients
      */
     public LogixClient logix(EthipTarget target) {
         core();
@@ -707,28 +902,46 @@ public final class EthipClient implements AutoCloseable {
         if (logix.size() >= MAX_TARGETS) {
             throw new OverloadException("too many targets");
         }
-        return logix.computeIfAbsent(target, t -> logix(channel(t)));
+        return logix.computeIfAbsent(target,
+                t -> new LogixClient(reporting(channel(t), t.address()), config.limits));
     }
 
     /**
-     * Returns a Logix tag client over a channel, for example a connection.
+     * Returns a new Logix tag client over a channel, for example a {@link CipConnection}. A connection carries larger
+     * requests than unconnected messages, so reads and writes need fewer fragments.
      *
      * @param channel channel to the controller
-     * @return a new tag client
+     * @return a new tag client; it does not share templates with other tag clients
      */
     public LogixClient logix(MessageChannel channel) {
-        return new LogixClient(channel, config.limits);
+        return new LogixClient(reporting(channel, peer(channel)), config.limits);
+    }
+
+    /** The channel that the Logix and PCCC clients use: it reports the replies that do not decode, when asked. */
+    private MessageChannel reporting(MessageChannel channel, InetSocketAddress peer) {
+        Objects.requireNonNull(channel, "channel");
+        Core c = core;
+        if (c == null || c.anomalies() == null || channel instanceof ReportingChannel) {
+            return channel;
+        }
+        return new ReportingChannel(channel, c.anomalies(), peer);
+    }
+
+    private static InetSocketAddress peer(MessageChannel channel) {
+        return channel instanceof CipConnection connection ? connection.peer() : null;
     }
 
     // ---- PCCC
 
     /**
      * Returns the PCCC client of an SLC 500, MicroLogix or PLC-5 controller, over unconnected messages. The same
-     * instance is returned for the same target.
+     * target always gives the same instance.
      *
      * @param target controller and route
      * @return the PCCC client
-     * @throws IllegalStateException when the client is not connected or has no originator
+     * @throws IllegalStateException when the client is not connected or has no
+     *                               {@link Builder#originator(int, long) originator}
+     * @throws OverloadException     when the client already has {@link #MAX_TARGETS} PCCC clients
      */
     public PcccClient pccc(EthipTarget target) {
         core();
@@ -739,20 +952,21 @@ public final class EthipClient implements AutoCloseable {
         if (pccc.size() >= MAX_TARGETS) {
             throw new OverloadException("too many targets");
         }
-        return pccc.computeIfAbsent(target, t -> pccc(channel(t)));
+        return pccc.computeIfAbsent(target, t -> pccc(reporting(channel(t), t.address())));
     }
 
     /**
-     * Returns a PCCC client over a channel, for example a connection.
+     * Returns a new PCCC client over a channel, for example a {@link CipConnection}.
      *
      * @param channel channel to the controller
      * @return a new PCCC client
-     * @throws IllegalStateException when the client has no originator
+     * @throws IllegalStateException when the client has no {@link Builder#originator(int, long) originator}
      */
     public PcccClient pccc(MessageChannel channel) {
         if (config.vendorId < 0) {
             throw new IllegalStateException("set originator() to send PCCC commands");
         }
-        return new PcccClient(channel, config.limits, config.vendorId, config.originatorSerial);
+        return new PcccClient(reporting(channel, peer(channel)), config.limits, config.vendorId,
+                config.originatorSerial);
     }
 }

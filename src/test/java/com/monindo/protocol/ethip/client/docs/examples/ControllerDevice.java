@@ -14,23 +14,23 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /** The device that the examples talk to: an Identity object, a few Logix tags and PCCC, on the loopback. */
-final class ControllerDevice implements AutoCloseable {
+public final class ControllerDevice implements AutoCloseable {
 
     private static final int STRUCTURE_HANDLE = 0x1234;
     private static final int TEMPLATE_ID = 0x101;
 
-    final FakeDevice device;
+    public final FakeDevice device;
 
-    ControllerDevice() throws IOException {
+    public ControllerDevice() throws IOException {
         device = new FakeDevice();
         device.objects = ControllerDevice::answer;
     }
 
-    EthipTarget target() {
+    public EthipTarget target() {
         return new EthipTarget(device.address(), com.monindo.protocol.ethip.Route.none());
     }
 
-    static EthipClient client() {
+    public static EthipClient client() {
         EthipClient client = EthipClient.builder().originator(0xFFFF, 1).build();
         client.connect();
         return client;

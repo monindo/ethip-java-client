@@ -4,7 +4,7 @@
 
     <groupId>com.monindo.protocol</groupId>
     <artifactId>ethip-client</artifactId>
-    <version>0.1.1</version>
+    <version>0.1.2</version>
     <packaging>jar</packaging>
 
     <name>ethip-client</name>
@@ -31,7 +31,7 @@
         <connection>scm:git:https://github.com/monindo/ethip-java-client.git</connection>
         <developerConnection>scm:git:https://github.com/monindo/ethip-java-client.git</developerConnection>
         <url>https://github.com/monindo/ethip-java-client</url>
-        <tag>v0.1.1</tag>
+        <tag>v0.1.2</tag>
     </scm>
 
     <properties>
@@ -40,7 +40,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <!-- Reproducible builds: fixed entry timestamps in the JAR. -->
-        <project.build.outputTimestamp>2026-12-16T19:22:42Z</project.build.outputTimestamp>
+        <project.build.outputTimestamp>2026-12-19T10:18:47Z</project.build.outputTimestamp>
 
         <!-- Knowledge base, read only by the tests that check the repository against it (internal/ethip/building.md). -->
         <ethip.kb.dir>${project.basedir}/../ethip-specs/knowledge-base</ethip.kb.dir>
@@ -53,7 +53,7 @@
         <interop.replay />
 
         <!-- Sibling module (build order: ethip-common, ethip-client, ethip-server). -->
-        <ethip-common.version>0.1.1</ethip-common.version>
+        <ethip-common.version>0.1.2</ethip-common.version>
         <!-- Test dependencies (test scope only). -->
         <junit.version>6.0.3</junit.version>
         <assertj.version>3.27.7</assertj.version>
@@ -151,6 +151,42 @@
             </testResource>
         </testResources>
 
+        <pluginManagement>
+            <plugins>
+                <!-- The API documentation: the javadoc jar of a release, and "mvn javadoc:javadoc" for a preview. -->
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-javadoc-plugin</artifactId>
+                    <version>${maven-javadoc-plugin.version}</version>
+                    <configuration>
+                        <release>${java.release}</release>
+                        <quiet>true</quiet>
+                        <doclint>all</doclint>
+                        <!-- A warning fails the build: a broken link, example or tag never reaches a release. -->
+                        <failOnWarnings>true</failOnWarnings>
+                        <!-- The plugin skips a run when its options did not change, and it does not see the sources of a
+                             module nor the examples. An option that changes in each build makes it run every time. -->
+                        <additionalJOption>-J-Dethip.build=${session.request.startTime.time}</additionalJOption>
+                        <doctitle>EtherNet/IP client ${project.version}</doctitle>
+                        <windowtitle>EtherNet/IP client ${project.version}</windowtitle>
+                        <bottom><![CDATA[Copyright &#169; 2026 Arnaud Rolly. Licensed under the <a href="https://www.gnu.org/licenses/agpl-3.0.html">GNU Affero General Public License, version 3</a> only. EtherNet/IP and CIP are trademarks of ODVA, Inc.]]></bottom>
+                        <!-- Links to the published javadoc of ethip-common, from an element list: no network. -->
+                        <offlineLinks>
+                            <offlineLink>
+                                <url>https://javadoc.io/doc/com.monindo.protocol/ethip-common/${ethip-common.version}/</url>
+                                <location>${project.basedir}/src/javadoc/links/ethip-common</location>
+                            </offlineLink>
+                        </offlineLinks>
+                        <additionalOptions>
+                            <!-- The code examples are tests: they compile and run with the test suite. -->
+                            <additionalOption>--snippet-path</additionalOption>
+                            <additionalOption>${project.basedir}/src/test/java/com/monindo/protocol/ethip/client/snippets</additionalOption>
+                        </additionalOptions>
+                    </configuration>
+                </plugin>
+            </plugins>
+        </pluginManagement>
+
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -208,6 +244,8 @@
                         <configuration>
                             <compilerArgs>
                                 <arg>-Xlint:all</arg>
+                                <!-- Javadoc of every public and protected element: complete, valid HTML, valid links. -->
+                                <arg>-Xdoclint:all/protected</arg>
                                 <arg>-Werror</arg>
                             </compilerArgs>
                         </configuration>
@@ -382,6 +420,21 @@
                 </configuration>
             </plugin>
 
+            <!-- The API documentation in every build, as the release makes it. Skip it with -Dmaven.javadoc.skip=true. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-javadoc-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>check-javadoc</id>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>javadoc-no-fork</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-install-plugin</artifactId>
@@ -402,7 +455,7 @@
                 <artifactId>maven-deploy-plugin</artifactId>
                 <version>${maven-deploy-plugin.version}</version>
             </plugin>
-            <!-- Releases run in CI only (.forgejo/workflows/release.yml); the procedure is in ethip-home RELEASING.md.
+            <!-- Releases run in CI only (.forgejo/workflows/release.yml); the procedure is in protocol-release RELEASING.md.
                  release:prepare also rewrites project.build.outputTimestamp, so each release has its own date. -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -556,6 +609,7 @@
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-javadoc-plugin</artifactId>
                         <version>${maven-javadoc-plugin.version}</version>
+                        <!-- The configuration is in pluginManagement. -->
                         <executions>
                             <execution>
                                 <id>attach-javadocs</id>
@@ -564,10 +618,6 @@
                                 </goals>
                             </execution>
                         </executions>
-                        <configuration>
-                            <release>${java.release}</release>
-                            <quiet>true</quiet>
-                        </configuration>
                     </plugin>
                 </plugins>
             </build>

@@ -7,36 +7,52 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * The parameters of an I/O (class 1) connection to the Assembly object of a device. The device documentation gives
- * the connection points and the sizes.
+ * The parameters of an I/O (class 1) connection to the Assembly object of a device. Start with
+ * {@link #exclusiveOwner exclusiveOwner}, {@link #inputOnly inputOnly} or {@link #listenOnly listenOnly}, change
+ * the defaults on the builder, then {@link Builder#build()}.
+ * {@snippet class=JavadocSnippetsTest region=io}
+ *
+ * <p>The documentation of the device, or its EDS file, gives the connection points (assembly instances), the sizes
+ * and the data format. A wrong size or a missing run/idle header makes the device refuse the connection: the
+ * extended status of the {@link com.monindo.protocol.ethip.CipException} tells which part is wrong.
+ *
+ * <p>The options are immutable.
  */
 public final class IoOptions {
 
-    /** Largest data size in one direction: a larger datagram is fragmented on an Ethernet network. */
+    /**
+     * Largest data size in one direction, in octets. A larger datagram does not fit in one Ethernet frame, and the
+     * network fragments it.
+     */
     public static final int MAX_DATA_OCTETS = 1_400;
     private static final Duration SHORTEST_RPI = Duration.ofMillis(1);
     private static final Duration LONGEST_RPI = Duration.ofSeconds(10);
     private static final int MAX_CONFIGURATION_OCTETS = 400;
 
-    /** What the connection may do. */
+    /**
+     * What the connection may do. Only one exclusive-owner connection at a time can write the outputs of a device.
+     */
     public enum Type {
         /** Writes the output assembly and reads the input assembly. */
         EXCLUSIVE_OWNER,
         /** Reads the input assembly and sends a heartbeat. */
         INPUT_ONLY,
-        /** Listens to the multicast data that another connection already causes. */
+        /**
+         * Listens to the multicast input data that another connection already causes. The data stops when that
+         * connection ends.
+         */
         LISTEN_ONLY
     }
 
     /** The priority of the connection. Networks that schedule traffic use it. */
     public enum Priority {
-        /** Low. */
+        /** Low priority. */
         LOW,
-        /** High. */
+        /** High priority. */
         HIGH,
         /** Scheduled, the usual value for I/O. */
         SCHEDULED,
-        /** Urgent. */
+        /** Urgent priority. */
         URGENT
     }
 
@@ -47,13 +63,16 @@ public final class IoOptions {
     }
 
     /**
-     * Starts the options of an exclusive-owner connection. The output has a run/idle header, the input none.
+     * Starts the options of an exclusive-owner connection: the client writes the output assembly and reads the input
+     * assembly. By default the output has a run/idle header and the input has none; change it with
+     * {@link Builder#runIdleHeader(boolean, boolean)}.
      *
-     * @param outputPoint connection point that the client writes
-     * @param outputSize  its size in octets
-     * @param inputPoint  connection point that the client reads
-     * @param inputSize   its size in octets
+     * @param outputPoint connection point that the client writes, 1 to 0xFFFF
+     * @param outputSize  its size in octets, without the run/idle header, 0 to {@link #MAX_DATA_OCTETS}
+     * @param inputPoint  connection point that the client reads, 1 to 0xFFFF
+     * @param inputSize   its size in octets, without the run/idle header, 0 to {@link #MAX_DATA_OCTETS}
      * @return the builder
+     * @throws IllegalArgumentException if a value is out of range
      */
     public static Builder exclusiveOwner(int outputPoint, int outputSize, int inputPoint, int inputSize) {
         Builder b = new Builder(Type.EXCLUSIVE_OWNER, outputPoint, size(outputSize), inputPoint, inputSize);
@@ -62,24 +81,28 @@ public final class IoOptions {
     }
 
     /**
-     * Starts the options of an input-only connection.
+     * Starts the options of an input-only connection: the client reads the input assembly, and sends a heartbeat
+     * without data so that the device keeps the connection. It does not change the outputs of the device.
      *
-     * @param heartbeatPoint connection point that the heartbeat names
-     * @param inputPoint     connection point that the client reads
-     * @param inputSize      its size in octets
+     * @param heartbeatPoint connection point that the heartbeat names, 1 to 0xFFFF; the device documentation gives it
+     * @param inputPoint     connection point that the client reads, 1 to 0xFFFF
+     * @param inputSize      its size in octets, 0 to {@link #MAX_DATA_OCTETS}
      * @return the builder
+     * @throws IllegalArgumentException if a value is out of range
      */
     public static Builder inputOnly(int heartbeatPoint, int inputPoint, int inputSize) {
         return new Builder(Type.INPUT_ONLY, heartbeatPoint, 0, inputPoint, inputSize);
     }
 
     /**
-     * Starts the options of a listen-only connection. It is always multicast.
+     * Starts the options of a listen-only connection. It receives the multicast input data of a connection that
+     * another originator, or this client, already holds. It is always multicast.
      *
-     * @param heartbeatPoint connection point that the heartbeat names
-     * @param inputPoint     connection point that the client reads
-     * @param inputSize      its size in octets
+     * @param heartbeatPoint connection point that the heartbeat names, 1 to 0xFFFF; the device documentation gives it
+     * @param inputPoint     connection point that the client reads, 1 to 0xFFFF
+     * @param inputSize      its size in octets, 0 to {@link #MAX_DATA_OCTETS}
      * @return the builder
+     * @throws IllegalArgumentException if a value is out of range
      */
     public static Builder listenOnly(int heartbeatPoint, int inputPoint, int inputSize) {
         Builder b = new Builder(Type.LISTEN_ONLY, heartbeatPoint, 0, inputPoint, inputSize);
@@ -109,7 +132,7 @@ public final class IoOptions {
         return rpi;
     }
 
-    /** Collects the options. */
+    /** Collects the options. Each setter checks its value at once. */
     public static final class Builder {
 
         private final Type type;
@@ -157,6 +180,7 @@ public final class IoOptions {
          * @param instance assembly instance, 0 to 0xFFFF
          * @param data     an even number of octets, at most 400; empty to send none
          * @return this builder
+         * @throws IllegalArgumentException if a value is out of range
          */
         public Builder configuration(int instance, CipData data) {
             Objects.requireNonNull(data, "data");
@@ -172,9 +196,13 @@ public final class IoOptions {
         /**
          * Sets the requested packet interval of both directions, 20 ms by default.
          *
+         * <p>The device can grant another interval: {@link IoConnection#outputInterval()} and
+         * {@link IoConnection#inputInterval()} give the granted values.
+         *
          * @param output interval of the data that the client sends, 1 ms to 10 s
          * @param input  interval of the data that the device sends, 1 ms to 10 s
          * @return this builder
+         * @throws IllegalArgumentException if an interval is out of range
          */
         public Builder intervals(Duration output, Duration input) {
             this.outputInterval = interval(output);
@@ -188,6 +216,7 @@ public final class IoOptions {
          *
          * @param value 0 to 7
          * @return this builder
+         * @throws IllegalArgumentException if {@code value} is not 0 to 7
          */
         public Builder timeoutMultiplier(int value) {
             if (value < 0 || value > 7) {

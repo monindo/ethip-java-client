@@ -13,6 +13,7 @@ import com.monindo.protocol.ethip.TagValue;
 import com.monindo.protocol.ethip.client.ClientLimits;
 import com.monindo.protocol.ethip.client.MessageChannel;
 import com.monindo.protocol.ethip.client.ServiceRequest;
+import com.monindo.protocol.ethip.client.internal.ReportingChannel;
 import com.monindo.protocol.ethip.codec.Octets;
 import com.monindo.protocol.ethip.codec.TagCodec;
 import java.util.ArrayList;
@@ -20,6 +21,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.OptionalInt;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Function;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -33,9 +35,15 @@ import java.util.concurrent.atomic.AtomicInteger;
  * the order of the characters in a string is not confirmed: the client swaps each pair of characters on the wire, and
  * the simulator cannot show whether a controller does the same. Check a known string on your controller first.
  *
+ * {@snippet class=JavadocSnippetsTest region=pccc}
+ *
  * <p>A returned stage fails with {@link CipException} when the device refuses Execute PCCC, with
  * {@link PcccException} when the PCCC command fails, and with {@link MalformedMessageException} when the reply does
- * not decode.
+ * not decode. It also fails for the other causes that the class description of
+ * {@link com.monindo.protocol.ethip.client.EthipClient} lists. A wrong address type, count or value throws
+ * {@link IllegalArgumentException} at once, before any traffic.
+ *
+ * <p>The client never sends a PCCC command again by itself. It is safe for use by many threads.
  */
 public final class PcccClient {
 
@@ -78,12 +86,15 @@ public final class PcccClient {
     private final AtomicInteger transactions = new AtomicInteger();
 
     /**
-     * Creates a PCCC client. Applications normally get one from the EthipClient.
+     * Creates a PCCC client. Applications usually get one from
+     * {@link com.monindo.protocol.ethip.client.EthipClient#pccc(com.monindo.protocol.ethip.client.EthipTarget)
+     * EthipClient.pccc}, which gives the originator identity of the client.
      *
      * @param channel      channel to the controller
      * @param limits       bounds
      * @param vendorId     CIP vendor id of the application, 0 to 65535
      * @param serialNumber serial number of the originator, 0 to 4294967295
+     * @throws IllegalArgumentException if {@code vendorId} or {@code serialNumber} is out of range
      */
     public PcccClient(MessageChannel channel, ClientLimits limits, int vendorId, long serialNumber) {
         this.channel = Objects.requireNonNull(channel, "channel");
@@ -102,6 +113,7 @@ public final class PcccClient {
      *
      * @param address for example {@code N7:0}, {@code F8:1} or {@code B3:0/5}; not a string
      * @return the value, see {@link #read(DataAddress, int)}
+     * @throws IllegalArgumentException if {@code address} is not a valid address, or is a string address
      */
     public CompletionStage<TagValue> read(String address) {
         return read(DataAddress.parse(address), 1);
@@ -121,7 +133,7 @@ public final class PcccClient {
             throw new IllegalArgumentException("a bit is read alone");
         }
         int octets = dataOctets(count, address.type().elementOctets());
-        return execute(LOGICAL_READ, logical(address, octets)).thenApply(data -> {
+        return execute(LOGICAL_READ, logical(address, octets), data -> {
             exactly(data, octets);
             OptionalInt bit = address.bit();
             if (bit.isPresent()) {
@@ -156,13 +168,13 @@ public final class PcccClient {
      *
      * @param address first element of an {@code ST} file
      * @param count   number of strings; 1 or 2 fit in one message
-     * @return the strings, one octet for each character (ISO 8859-1). The character order is not confirmed on a physical
-     *         controller, see the class description
+     * @return the strings, one octet for each character (ISO 8859-1). The character order is not confirmed on a
+     *         physical controller, see the class description
      */
     public CompletionStage<List<String>> readStrings(DataAddress address, int count) {
         string(address);
         int octets = dataOctets(count, address.type().elementOctets());
-        return execute(LOGICAL_READ, logical(address, octets)).thenApply(data -> strings(data, count));
+        return execute(LOGICAL_READ, logical(address, octets), data -> strings(data, count));
     }
 
     /**
@@ -195,7 +207,7 @@ public final class PcccClient {
         noBit(address);
         int octets = dataOctets(count, 2);
         Octets.Writer w = plc5(address, count).u8(octets);
-        return execute(WORD_RANGE_READ, w).thenApply(data -> {
+        return execute(WORD_RANGE_READ, w, data -> {
             exactly(data, octets);
             return TagCodec.decodeValues(TagCodec.Type.of(CipType.INT), data);
         });
@@ -230,24 +242,24 @@ public final class PcccClient {
     }
 
     /**
-     * Reads elements with a PLC-5 typed read. The reply gives the type. A reply with a type that is not listed below, or
-     * with another number of elements, fails with {@link MalformedMessageException}. Use
-     * {@link #readPlc5TypedStrings} for an {@code ST} file.
+     * Reads elements with a PLC-5 typed read. The reply gives the type. A reply with a type that is not listed below,
+     * or with another number of elements, fails with {@link MalformedMessageException}. Use
+     * {@link #readPlc5TypedStrings readPlc5TypedStrings} for an {@code ST} file.
      *
      * <p>The typed commands are checked against one third-party simulator only, not against a physical controller.
      *
      * @param address first element; not a string and not a bit
      * @param count   number of elements; one message takes at most 117 elements of an {@code N} or {@code B} file and
      *                58 of an {@code F} or {@code L} file
-     * @return {@code SINT}, {@code INT}, {@code DINT} or {@code REAL} values; {@code UINT} values for bit strings, which
-     *         is how the tested simulator answers for a {@code B} file
+     * @return {@code SINT}, {@code INT}, {@code DINT} or {@code REAL} values; {@code UINT} values for bit strings,
+     *         which is how the tested simulator answers for a {@code B} file
      */
     public CompletionStage<TagValue> readPlc5Typed(DataAddress address, int count) {
         noBit(address);
         CipType file = numeric(address);
         typedOctets(address, count, file.size(), file == CipType.REAL ? 2 : 1);
         Octets.Writer w = plc5(address, count).u16(count);
-        return execute(TYPED_READ, w).thenApply(data -> typedValues(data, count));
+        return execute(TYPED_READ, w, data -> typedValues(data, count));
     }
 
     /**
@@ -311,7 +323,7 @@ public final class PcccClient {
         string(address);
         typedOctets(address, count, STRING_OCTETS, 2);
         Octets.Writer w = plc5(address, count).u16(count);
-        return execute(TYPED_READ, w).thenApply(data -> typedStrings(data, count));
+        return execute(TYPED_READ, w, data -> typedStrings(data, count));
     }
 
     /**
@@ -533,19 +545,24 @@ public final class PcccClient {
         if (1 + arguments.size() > MESSAGE_OCTETS) {
             throw new IllegalArgumentException("the request does not fit in one PCCC message");
         }
-        return execute(function, arguments).thenApply(data -> {
+        return execute(function, arguments, data -> {
             exactly(data, 0);
             return null;
         });
     }
 
-    private CompletionStage<CipData> execute(int function, Octets.Writer arguments) {
+    /**
+     * Sends one PCCC command and decodes the data of its reply. With anomaly reports on, a reply that does not decode
+     * gives a report.
+     */
+    private <R> CompletionStage<R> execute(int function, Octets.Writer arguments, Function<CipData, R> decoder) {
         int transaction = transactions.incrementAndGet() & 0xFFFF;
         CipData data = new Octets.Writer().u8(REQUESTOR_ID_OCTETS).u16(vendorId).u32(serialNumber)
                 .u8(COMMAND).u8(0).u16(transaction).u8(function).bytes(arguments.toBytes()).toData();
         ServiceRequest request = new ServiceRequest(new ServiceCode(EXECUTE_PCCC),
                 CipPath.of(new ClassId(PCCC_CLASS), new InstanceId(1)), data);
-        return channel.send(request).thenApply(reply -> result(reply.requireSuccess(), transaction));
+        return channel.send(request).thenApply(reply -> ReportingChannel.decode(channel, EXECUTE_PCCC, reply,
+                r -> decoder.apply(result(r.requireSuccess(), transaction))));
     }
 
     private static CipData result(CipData reply, int transaction) {

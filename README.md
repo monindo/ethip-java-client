@@ -1,5 +1,9 @@
 # ethip-java-client
 
+[![Maven Central](https://img.shields.io/maven-central/v/com.monindo.protocol/ethip-client?label=Maven%20Central)](https://central.sonatype.com/artifact/com.monindo.protocol/ethip-client)
+[![Licence](https://img.shields.io/github/license/monindo/ethip-java-client)](LICENSE)
+[![Java 21](https://img.shields.io/badge/Java-21%2B-orange)](https://openjdk.org/projects/jdk/21/)
+
 A Java client for EtherNet/IP and CIP devices. It reads and writes Logix tags, exchanges cyclic I/O data and calls
 any CIP service. It is part of the [Monindo protocol libraries](#monindo-protocol-libraries).
 
@@ -39,14 +43,14 @@ Maven Central has the library. Add it to the `pom.xml` of your project:
 <dependency>
     <groupId>com.monindo.protocol</groupId>
     <artifactId>ethip-client</artifactId>
-    <version>0.1.1</version>
+    <version>0.1.2</version>
 </dependency>
 ```
 
 With Gradle:
 
 ```kotlin
-implementation("com.monindo.protocol:ethip-client:0.1.1")
+implementation("com.monindo.protocol:ethip-client:0.1.2")
 ```
 
 The client brings ethip-common with it.
@@ -54,7 +58,10 @@ The client brings ethip-common with it.
 ## Quick start
 
 ```java
-try (EthipClient client = EthipClient.builder().originator(vendorId, serialNumber).build()) {
+try (EthipClient client = EthipClient.builder()
+        .originator(vendorId, serialNumber)
+        .anomalyReports(true)
+        .build()) {
     client.connect();
     LogixClient logix = client.logix(EthipTarget.logix("192.0.2.10", 0));
     TagValue value = logix.readTag("Counter").toCompletableFuture().join();
@@ -62,7 +69,8 @@ try (EthipClient client = EthipClient.builder().originator(vendorId, serialNumbe
 ```
 
 `vendorId` is your CIP vendor id. The library has no default. [First steps](docs/tutorials/first-steps.md) explains
-each line.
+each line. With `anomalyReports(true)`, a device that does not follow the protocol gives a log line that you can paste
+into an issue: see [report a protocol anomaly](docs/how-to/report-a-protocol-anomaly.md).
 
 ## Documentation
 
@@ -75,6 +83,7 @@ each line.
 | Solve a problem | [Troubleshooting](docs/how-to/troubleshoot.md) |
 | Check a device or library | [Compatibility](docs/reference/compatibility.md) |
 | See every page | [Documentation](docs/README.md) |
+| See what changed in each version | [Changelog](CHANGELOG.md) |
 
 ## Tested with
 

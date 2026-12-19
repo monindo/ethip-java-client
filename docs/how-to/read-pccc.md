@@ -10,6 +10,7 @@ your controller before you rely on it.
 
 ```java
 EthipClient client = EthipClient.builder()
+        .anomalyReports(true)
         .originator(vendorId, serialNumber)
         .build();
 client.connect();

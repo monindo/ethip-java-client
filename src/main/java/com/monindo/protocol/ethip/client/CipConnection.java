@@ -7,14 +7,25 @@ import com.monindo.protocol.ethip.codec.ConnectionManager;
 import com.monindo.protocol.ethip.codec.Cpf;
 import com.monindo.protocol.ethip.codec.Encapsulation;
 import com.monindo.protocol.ethip.codec.MessageRouter;
+import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * An open class 3 connection to the Message Router of a device. It ends when it is closed, when its TCP
- * connection is lost, or when the device times it out after a period without request.
+ * An open class 3 connection to the Message Router of a device.
+ * {@link EthipClient#openConnection EthipClient.openConnection} opens it. Send
+ * requests on it directly, or give it to {@link EthipClient#logix(MessageChannel)} or
+ * {@link EthipClient#pccc(MessageChannel)}.
+ * {@snippet class=JavadocSnippetsTest region=connection}
+ *
+ * <p>The connection ends when the application closes it, when its TCP connection ends, or when the device times it
+ * out: send a request at least once in each timeout of the {@link ConnectionOptions}. After the end, a request fails
+ * with {@link ConnectionClosedException}: open a new connection. The client never sends a request on a connection
+ * again.
+ *
+ * <p>It is safe for use by many threads. The client sends the requests in the order of the calls.
  */
 public final class CipConnection implements MessageChannel, AutoCloseable {
 
@@ -38,7 +49,8 @@ public final class CipConnection implements MessageChannel, AutoCloseable {
     }
 
     /**
-     * Returns the connection size that was opened.
+     * Returns the size of the connection that the device accepted. It can be smaller than the size of the options,
+     * when the device does not support large connections.
      *
      * @return the size in octets
      */
@@ -46,11 +58,27 @@ public final class CipConnection implements MessageChannel, AutoCloseable {
         return size;
     }
 
+    /** The device, for the anomaly reports. */
+    InetSocketAddress peer() {
+        return session.address();
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>For a connection, it is the connection size minus the two octets of the sequence count.
+     */
     @Override
     public int maxRequestOctets() {
         return size - 2;
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>A request larger than {@link #maxRequestOctets()} fails with {@link IllegalArgumentException}, and a
+     * request on a closed connection fails with {@link ConnectionClosedException}, both without traffic.
+     */
     @Override
     public CompletionStage<ServiceReply> send(ServiceRequest request) {
         CipData message = MessageRouter.request(request.service().value(), request.path(), request.data());
@@ -80,15 +108,17 @@ public final class CipConnection implements MessageChannel, AutoCloseable {
         });
     }
 
+    /** {@inheritDoc} */
     @Override
     public CompletionStage<List<ServiceReply>> sendAll(List<ServiceRequest> requests) {
         return Replies.sendAll(this, requests, r -> client.parseReply(r, session.peer()));
     }
 
     /**
-     * Closes the connection with Forward_Close.
+     * Closes the connection with Forward_Close, so that the device frees it at once. A second call does nothing.
      *
-     * @return completes when the device has answered
+     * @return completes when the device has answered; fails with {@link com.monindo.protocol.ethip.CipException}
+     *         when the device refuses, for example because it had already closed the connection
      */
     public CompletionStage<Void> closeAsync() {
         if (!closed.compareAndSet(false, true) || session.generation() != generation) {
@@ -97,7 +127,7 @@ public final class CipConnection implements MessageChannel, AutoCloseable {
         return client.forwardClose(session, opened.triad(), closePath);
     }
 
-    /** Starts {@link #closeAsync()} and does not wait. */
+    /** Starts {@link #closeAsync()} and does not wait for the answer of the device. */
     @Override
     public void close() {
         closeAsync();

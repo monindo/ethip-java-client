@@ -3,7 +3,10 @@ package com.monindo.protocol.ethip.client.pccc;
 import com.monindo.protocol.ethip.CipType;
 import java.util.Optional;
 
-/** The kinds of data file that the client reads and writes. */
+/**
+ * The kinds of data file that the client reads and writes. The letters of the kind start the text of a
+ * {@link DataAddress}, for example {@code N} in {@code N7:0}.
+ */
 public enum FileType {
     /** {@code N} file, signed 16-bit integers. */
     INTEGER("N", 0x89, 2, CipType.INT),

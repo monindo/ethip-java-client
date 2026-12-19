@@ -6,6 +6,7 @@ import com.monindo.protocol.ethip.MalformedMessageException;
 import com.monindo.protocol.ethip.codec.IoDatagram;
 import com.monindo.protocol.ethip.codec.Octets;
 import com.monindo.protocol.ethip.diagnostics.DiagnosticEvent;
+import com.monindo.protocol.ethip.support.MessageRedaction;
 import com.monindo.protocol.ethip.transport.Cycle;
 import com.monindo.protocol.ethip.transport.UdpSocket;
 import com.monindo.protocol.ethip.transport.Watchdog;
@@ -80,7 +81,12 @@ public final class IoEngine {
             this.output = CipData.of(new byte[setup.outputSize()]);
         }
 
-        /** Any thread. */
+        /**
+         * Any thread.
+         *
+         * @param data the output data, of the output size
+         * @throws IllegalArgumentException if the data does not have the output size
+         */
         public void output(CipData data) {
             if (data.length() != setup.outputSize()) {
                 throw new IllegalArgumentException("output holds " + setup.outputSize() + " octets");
@@ -88,27 +94,47 @@ public final class IoEngine {
             this.output = data;
         }
 
-        /** Any thread. */
+        /**
+         * Any thread.
+         *
+         * @param value the run bit of the next output datagrams: {@code true} for run, {@code false} for idle
+         */
         public void run(boolean value) {
             this.run = value;
         }
 
-        /** Datagrams of this connection that were accepted. Any thread. */
+        /**
+         * Datagrams of this connection that were accepted. Any thread.
+         *
+         * @return the count, from 0
+         */
         public long accepted() {
             return accepted.get();
         }
 
-        /** The last input data, or {@code null} before the first. Any thread. */
+        /**
+         * The last input data, or {@code null} before the first. Any thread.
+         *
+         * @return the input data
+         */
         public CipData input() {
             return input;
         }
 
-        /** Whether the traffic has stopped. Any thread. */
+        /**
+         * Whether the traffic has stopped. Any thread.
+         *
+         * @return {@code true} after {@link #stop(String)} or a timeout
+         */
         public boolean ended() {
             return ended;
         }
 
-        /** Stops the traffic and tells the application. Calls after the first do nothing. */
+        /**
+         * Stops the traffic and tells the application. Calls after the first do nothing.
+         *
+         * @param reason why the traffic stops, for the application
+         */
         public void stop(String reason) {
             if (ended) {
                 return;
@@ -197,6 +223,13 @@ public final class IoEngine {
     private final Map<InetAddress, Membership> groups = new HashMap<>();
     private UdpSocket socket;
 
+    /**
+     * An engine that has no socket yet.
+     *
+     * @param core       the shared state of the client
+     * @param localPort  the local UDP port, 2222 by default
+     * @param remotePort the UDP port of the devices, 2222 by default
+     */
     public IoEngine(Core core, int localPort, int remotePort) {
         this.core = core;
         this.localPort = localPort;
@@ -225,12 +258,22 @@ public final class IoEngine {
         return s;
     }
 
-    /** The address of the I/O socket, for tests. */
+    /**
+     * The address of the I/O socket, for tests.
+     *
+     * @return the address, or {@code null} before the socket opens
+     */
     public InetSocketAddress localAddress() {
         return socket == null ? null : socket.localAddress();
     }
 
-    /** Starts the traffic of a connection that the device has opened. */
+    /**
+     * Starts the traffic of a connection that the device has opened.
+     *
+     * @param setup what the connection needs
+     * @return the link, to change the output and stop the traffic
+     * @throws ConnectionClosedException if the socket cannot open
+     */
     public Link start(Setup setup) {
         prepare();
         Link link = new Link(setup);
@@ -287,6 +330,10 @@ public final class IoEngine {
     }
 
     private void datagram(InetSocketAddress from, byte[] octets) {
+        core.receive(from, () -> octets, MessageRedaction.Layer.IO, "udp", false, () -> handle(from, octets));
+    }
+
+    private void handle(InetSocketAddress from, byte[] octets) {
         IoDatagram d;
         try {
             d = IoDatagram.decode(octets);

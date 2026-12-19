@@ -29,6 +29,11 @@ How-to guide. Find the cause of a problem. Turn on the diagnostics first: see
 | no `inputChanged` call | a firewall blocks UDP 2222; the multicast group is not forwarded | allow the port; try unicast |
 | the connection ends with "timed out" | datagrams are lost or late | raise the interval or the timeout multiplier |
 
+## A device that does not follow the protocol
+
+Turn on `anomalyReports(true)`. Each `SECURITY_MALFORMED` event then names a report line that you can send to the
+maintainers. See [report a protocol anomaly](report-a-protocol-anomaly.md).
+
 ## Ask for help
 
 Give the version, the diagnostic events and the exception message. Do not attach captures of a production network.

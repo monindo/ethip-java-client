@@ -7,6 +7,7 @@ How-to guide. You need the address of the controller and its slot. New to the li
 
 ```java
 EthipClient client = EthipClient.builder()
+        .anomalyReports(true)
         .originator(vendorId, serialNumber)
         .build();
 client.connect();

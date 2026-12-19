@@ -17,13 +17,18 @@ import java.util.Optional;
  *
  * @param program    program name, without the {@code Program:} prefix
  * @param name       tag name in the program
- * @param symbolType symbol type word
+ * @param symbolType symbol type word, with the bits that {@link TagInfo} describes
  */
 public record ProgramTag(String program, String name, int symbolType) {
 
     static final String PREFIX = "Program:";
 
-    /** Checks that each name is one plain name, so that {@link #tagName()} names this tag and no other. */
+    /**
+     * Checks that each name is one plain name, so that {@link #tagName()} names this tag and no other.
+     *
+     * @throws IllegalArgumentException if {@code program} or {@code name} is not one plain name
+     * @throws NullPointerException     if a field is {@code null}
+     */
     public ProgramTag {
         Objects.requireNonNull(program, "program");
         Objects.requireNonNull(name, "name");

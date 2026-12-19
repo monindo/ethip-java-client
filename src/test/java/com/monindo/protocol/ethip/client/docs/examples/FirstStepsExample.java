@@ -31,6 +31,7 @@ class FirstStepsExample {
     /** Step 2 and the README: these connect to a real address, so they compile only. */
     void createTheClient() {
         EthipClient client = EthipClient.builder()
+                .anomalyReports(true)
                 .originator(vendorId, serialNumber)
                 .build();
         client.connect();
@@ -38,7 +39,10 @@ class FirstStepsExample {
     }
 
     void readme() {
-        try (EthipClient client = EthipClient.builder().originator(vendorId, serialNumber).build()) {
+        try (EthipClient client = EthipClient.builder()
+                .originator(vendorId, serialNumber)
+                .anomalyReports(true)
+                .build()) {
             client.connect();
             LogixClient logix = client.logix(EthipTarget.logix("192.0.2.10", 0));
             TagValue value = logix.readTag("Counter").toCompletableFuture().join();

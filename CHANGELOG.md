@@ -1,0 +1,44 @@
+# Changelog
+
+The changes in each released version of this library, the most recent first. Each version also has a release page on
+GitHub, with how to get the files and how to verify them.
+
+## 0.1.2 - 2026-12-19
+
+- New builder option `EthipClient.Builder.anomalyReports(boolean)`, default false. With it, each message that the
+  client cannot decode, and each reply to no request, gives an anomaly report. The client refuses the same messages as
+  before.
+- A report is one `WARNING` line on the `System.Logger` named `com.monindo.protocol.ethip.anomaly`, with a link to the
+  new "Protocol anomaly" issue form. The diagnostic event and the `MalformedMessageException` give the id of the
+  report. The new guide "Report a protocol anomaly" tells how to send it.
+- Security: a report removes IP addresses, tag names, attribute values, structure values, PCCC data and I/O data.
+  Numbers stay. A report about an exception inside the client asks for private disclosure. The client writes at most
+  10 reports in one minute.
+- The API documentation is complete: the defaults, ranges, failures and threads of each public type. Its examples run
+  as tests, and it links to the API documentation of ethip-common.
+- `CHANGELOG.md` lists the changes of each version. The README links to it.
+- Security: the build for Maven Central no longer runs on GitHub. GitHub keeps no build provenance attestation for the
+  jars of this version.
+
+## 0.1.1 - 2026-12-16
+
+- No change to the code or the tests.
+- Maven Central has the library as `com.monindo.protocol:ethip-client:0.1.1`. Its pom now gives the project page and a
+  developer contact.
+- A GitHub workflow builds and tests the release tag for Maven Central. GitHub keeps a build provenance attestation for
+  each jar.
+- The README has a new "Add the dependency" section, for Maven and Gradle. The first-steps tutorial takes the library
+  from Maven Central, not from a local build.
+- Security: every file on Maven Central has a signature from the release key `9B8950E0AE271249B236D7537F608781D4225E28`.
+
+## 0.1.0 - 2026-12-16
+
+- First public release.
+- Logix tags by name or by symbol instance: read, write and list, with structures and large arrays. Program tags have
+  their own list.
+- SLC 500, MicroLogix and PLC-5 data files over PCCC.
+- Device discovery, attribute services and explicit messages, unconnected or on a class 3 connection.
+- Class 1 I/O connections, unicast and multicast, with electronic keys.
+- An asynchronous API based on `CompletionStage`.
+- Security: every queue, table and decoder has a limit. Retries are off by default, and only requests that read are
+  retried. A reply without the reply bit is refused, unless you set `acceptRepliesWithoutReplyBit`.

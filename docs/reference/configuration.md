@@ -12,6 +12,7 @@ Reference. See also [how to troubleshoot](../how-to/troubleshoot.md).
 | `acceptRepliesWithoutReplyBit(accept)` | false | accepts CIP replies that do not have the reply bit, see the warning below |
 | `callbackExecutor(executor)` | an executor that the client owns | runs the completion of requests |
 | `diagnostics(listener)` | none | receives diagnostic events |
+| `anomalyReports(enabled)` | false | logs a report line when a device does not follow the protocol, see [report a protocol anomaly](../how-to/report-a-protocol-anomaly.md) |
 
 The client does not close an executor that the application gives.
 

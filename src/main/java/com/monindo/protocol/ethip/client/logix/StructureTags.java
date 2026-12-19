@@ -1,6 +1,11 @@
 package com.monindo.protocol.ethip.client.logix;
 
-/** Which structure tags a tag list holds. Atomic tags are always in the list. */
+/**
+ * Which structure tags a tag list holds. The tags of elementary types are always in the list.
+ *
+ * @see LogixClient#listTags(StructureTags)
+ * @see LogixClient#listProgramTags(String, StructureTags)
+ */
 public enum StructureTags {
 
     /** Only tags of user-defined structures. */

@@ -11,6 +11,7 @@ import com.monindo.protocol.ethip.codec.Cpf;
 import com.monindo.protocol.ethip.codec.Encapsulation;
 import com.monindo.protocol.ethip.codec.Octets;
 import com.monindo.protocol.ethip.diagnostics.DiagnosticEvent;
+import com.monindo.protocol.ethip.support.MessageRedaction;
 import com.monindo.protocol.ethip.transport.FramedTcp;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -43,13 +44,23 @@ public final class Session {
     private long contexts;
     private int generation;
 
+    /**
+     * A session that is not connected yet.
+     *
+     * @param core    the shared state of the client
+     * @param address the address of the device
+     */
     public Session(Core core, InetSocketAddress address) {
         this.core = core;
         this.address = address;
         this.peer = address.toString();
     }
 
-    /** Changes each time the TCP connection is lost. A CIP connection does not outlive its generation. */
+    /**
+     * Changes each time the TCP connection is lost. A CIP connection does not outlive its generation.
+     *
+     * @return the generation, from 0
+     */
     public int generation() {
         return generation;
     }
@@ -60,6 +71,8 @@ public final class Session {
      * @param command encapsulation command
      * @param data    builds the command data when the request is sent, on the loop thread
      * @param matcher reads the reply; {@code null} means that the reply is for another request
+     * @param <T> the type of the result
+     * @return the result; it fails with the exceptions of the client
      */
     public <T> CompletableFuture<T> submit(int command, Supplier<CipData> data, Matcher<T> matcher) {
         Pending<T> p = new Pending<>(command, data, matcher::match);
@@ -71,16 +84,39 @@ public final class Session {
         return p.future;
     }
 
-    /** Reads a reply. */
+    /**
+     * Reads a reply.
+     *
+     * @param <T> the type of the result
+     */
     @FunctionalInterface
     public interface Matcher<T> {
-        /** The result, or {@code null} when the reply does not answer this request. */
+        /**
+         * The result, or {@code null} when the reply does not answer this request.
+         *
+         * @param reply   a reply of the session
+         * @param context the sender context of the request
+         * @return the result, or {@code null}
+         */
         T match(Encapsulation reply, long context);
     }
 
-    /** The peer address, for diagnostics. */
+    /**
+     * The peer address, for diagnostics.
+     *
+     * @return the address as text
+     */
     public String peer() {
         return peer;
+    }
+
+    /**
+     * The peer address.
+     *
+     * @return the address
+     */
+    public InetSocketAddress address() {
+        return address;
     }
 
     private void enqueue(Pending<?> p) {
@@ -150,7 +186,8 @@ public final class Session {
                 @Override
                 public void message(Encapsulation message) {
                     if (mine == generation) {
-                        received(message);
+                        core.receive(address, message::encode, MessageRedaction.Layer.ENCAPSULATION, "tcp", true,
+                                () -> received(message));
                     }
                 }
 
