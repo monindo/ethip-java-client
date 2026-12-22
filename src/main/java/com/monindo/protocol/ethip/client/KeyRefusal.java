@@ -3,14 +3,13 @@ package com.monindo.protocol.ethip.client;
 import com.monindo.protocol.ethip.CipException;
 import com.monindo.protocol.ethip.CipPath;
 import com.monindo.protocol.ethip.CipStatus;
+import com.monindo.protocol.ethip.codec.ConnectionManager;
 import com.monindo.protocol.ethip.diagnostics.DiagnosticEvent;
 import com.monindo.protocol.ethip.support.Diagnostics;
 import java.util.Optional;
 
 /** The failure of a Forward_Open that a device refused because of the electronic key: it says what to change. */
 final class KeyRefusal {
-
-    private static final int CONNECTION_FAILURE = 0x01;
 
     private KeyRefusal() {
     }
@@ -26,7 +25,7 @@ final class KeyRefusal {
      */
     static CipException of(CipStatus status, Optional<CipPath.ElectronicKey> key, String setting, Diagnostics sink,
             String peer) {
-        if (key.isEmpty() || status.general() != CONNECTION_FAILURE) {
+        if (key.isEmpty() || status.general() != ConnectionManager.CONNECTION_FAILURE) {
             return new CipException(status);
         }
         String reason = reason(status);
@@ -46,17 +45,17 @@ final class KeyRefusal {
     private static String reason(CipStatus status) {
         for (int word : status.extended()) {
             switch (word) {
-                case 0x0114 -> {
+                case ConnectionManager.KEY_WRONG_VENDOR_OR_PRODUCT -> {
                     return "wrong vendor or product";
                 }
-                case 0x0115 -> {
+                case ConnectionManager.KEY_WRONG_DEVICE_TYPE -> {
                     return "wrong device type";
                 }
-                case 0x0116 -> {
+                case ConnectionManager.KEY_WRONG_REVISION -> {
                     return "wrong revision";
                 }
                 // Devices that cannot read a key answer that the path holds an invalid segment.
-                case 0x0315 -> {
+                case ConnectionManager.INVALID_SEGMENT -> {
                     return "it does not read keys";
                 }
                 default -> {

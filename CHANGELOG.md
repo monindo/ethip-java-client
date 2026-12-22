@@ -3,6 +3,23 @@
 The changes in each released version of this library, the most recent first. Each version also has a release page on
 GitHub, with how to get the files and how to verify them.
 
+## 0.1.3 - 2026-12-22
+
+- New: structures by member name. `LogixClient` has `readStructure`, `readStructures`, `writeStructure` and
+  `decodeStructures`. The new type `LogixStructure` also gives the bits of a BOOL array and maps to records.
+- New: tag subscriptions. `LogixClient.subscribe` reads tags at a period and reports the changes, with an optional
+  deadband, to a `TagListener`. A `TagSubscription` stops the reads.
+- New guide "Watch tags". The guide "Read structures" now uses member names.
+- Security: the client checks the templates of a structure against limits. It refuses a template that holds itself.
+- Fix: `EthipClient.close()` now fails a discovery that still collects replies, with `ConnectionClosedException`.
+- Fix: a discovery that cannot send its request now closes its socket.
+- Fix: the input listener of an I/O connection now gets each input with the run bit that came with it.
+- The library moved from Maven Central to the Maven repository `https://maven.monindo.com`. The Maven coordinates are
+  the same. Maven Central does not get this version.
+- The README links to the Javadoc and the SBOM on `https://maven.monindo.com`. It tells how to verify a signature.
+- The "Protocol anomaly" issue form has a new optional field for the report of `ethip probe`.
+- The README announces a commercial licence, available from February 2027.
+
 ## 0.1.2 - 2026-12-19
 
 - New builder option `EthipClient.Builder.anomalyReports(boolean)`, default false. With it, each message that the

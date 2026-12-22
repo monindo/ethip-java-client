@@ -16,8 +16,10 @@ import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.BiFunction;
@@ -27,65 +29,100 @@ public final class Discovery {
 
     private static final int MAX_DELAY_MILLIS = 2_000;
 
-    private Discovery() {
+    private final Core core;
+    /** One entry for each discovery that still collects: it ends that discovery. Loop thread only. */
+    private final Set<Runnable> collecting = new LinkedHashSet<>();
+    private boolean closed;
+
+    /**
+     * No discovery runs yet.
+     *
+     * @param core the shared state of the client
+     */
+    public Discovery(Core core) {
+        this.core = core;
     }
 
     /**
-     * Sends one ListIdentity request and collects the replies until the window ends. A device that answers twice gives
-     * one entry. A reply after {@code maxEntries} devices is dropped and counted as {@code SECURITY_OVERLOAD}.
+     * Sends ListIdentity and collects the replies for the window.
      *
-     * @param <T>         the type of an entry
-     * @param core        the shared state of the client
-     * @param destination the unicast or broadcast address
-     * @param window      how long to collect the replies
-     * @param maxEntries  the most devices to keep
-     * @param random      random bits for the sender context; the low 16 bits are replaced
-     * @param entry       makes an entry from the address and the identity of a device
-     * @return the entries, when the window ends; {@link ConnectionClosedException} if the client is closed or the
-     *         socket fails
+     * @param destination a device or a broadcast address
+     * @param window      how long to collect
+     * @param maxEntries  largest number of devices
+     * @param random      the random part of the sender context
+     * @param entry       makes one result from the source and the identity
+     * @param <T>         the type of one result
+     * @return the results, after the window
      */
-    public static <T> CompletableFuture<List<T>> run(Core core, InetSocketAddress destination, Duration window,
-            int maxEntries, long random, BiFunction<InetSocketAddress, DeviceIdentity, T> entry) {
+    public <T> CompletableFuture<List<T>> run(InetSocketAddress destination, Duration window, int maxEntries,
+            long random, BiFunction<InetSocketAddress, DeviceIdentity, T> entry) {
         CompletableFuture<List<T>> result = new CompletableFuture<>();
         // The first two octets of the context are the longest time a device may wait before it answers.
         long delay = Math.min(MAX_DELAY_MILLIS, Math.max(1, window.toMillis() / 2));
         long context = random & ~0xFFFFL | delay;
         try {
-            core.loop().execute(() -> start(core, destination, window, maxEntries, context, entry, result));
+            core.loop().execute(() -> start(destination, window, maxEntries, context, entry, result));
         } catch (RejectedExecutionException e) {
             result.completeExceptionally(new ConnectionClosedException("client closed"));
         }
         return result;
     }
 
-    private static <T> void start(Core core, InetSocketAddress destination, Duration window, int maxEntries,
-            long context, BiFunction<InetSocketAddress, DeviceIdentity, T> entry, CompletableFuture<List<T>> result) {
+    /** Fails the discoveries that still collect, and every later one. Loop thread only. */
+    public void close() {
+        closed = true;
+        List.copyOf(collecting).forEach(Runnable::run);
+        collecting.clear();
+    }
+
+    private <T> void start(InetSocketAddress destination, Duration window, int maxEntries, long context,
+            BiFunction<InetSocketAddress, DeviceIdentity, T> entry, CompletableFuture<List<T>> result) {
+        if (closed) {
+            core.fail(result, new ConnectionClosedException("client closed"));
+            return;
+        }
         Map<InetSocketAddress, T> found = new LinkedHashMap<>();
+        UdpSocket socket = null;
         try {
-            UdpSocket socket = UdpSocket.open(core.loop(), new InetSocketAddress("0.0.0.0", 0), true,
+            socket = UdpSocket.open(core.loop(), new InetSocketAddress("0.0.0.0", 0), true,
                     (from, octets) -> core.receive(from, () -> octets, MessageRedaction.Layer.ENCAPSULATION,
-                            "udp", true, () -> {
-                        DeviceIdentity identity = read(core, from, octets, context);
-                        if (identity == null) {
-                            return;
-                        }
-                        if (found.size() >= maxEntries && !found.containsKey(from)) {
-                            core.diagnostics().emit(DiagnosticEvent.Type.SECURITY_OVERLOAD, from.toString(),
-                                    "discovery answer dropped; see ClientLimits discoveryEntries");
-                            return;
-                        }
-                        core.diagnostics().count(DiagnosticEvent.Type.DISCOVERY);
-                        found.put(from, entry.apply(from, identity));
-                    }));
+                            "udp", true, () -> collect(from, octets, context, maxEntries, entry, found)));
             socket.send(Encapsulation.request(Encapsulation.LIST_IDENTITY, 0, context, CipData.empty()).encode(),
                     destination);
-            core.loop().schedule(window, () -> {
-                socket.close();
-                core.succeed(result, new ArrayList<>(found.values()));
-            });
         } catch (IOException | RuntimeException e) {
+            if (socket != null) {
+                socket.close();
+            }
             core.fail(result, new ConnectionClosedException("discovery failed: " + e.getMessage()));
+            return;
         }
+        UdpSocket open = socket;
+        Runnable abort = () -> {
+            open.close();
+            core.fail(result, new ConnectionClosedException("client closed"));
+        };
+        collecting.add(abort);
+        core.loop().schedule(window, () -> {
+            if (collecting.remove(abort)) {
+                open.close();
+                core.succeed(result, new ArrayList<>(found.values()));
+            }
+        });
+    }
+
+    private <T> void collect(InetSocketAddress from, byte[] octets, long context, int maxEntries,
+            BiFunction<InetSocketAddress, DeviceIdentity, T> entry, Map<InetSocketAddress, T> found) {
+        DeviceIdentity identity = read(core, from, octets, context);
+        if (identity == null) {
+            return;
+        }
+        if (found.size() >= maxEntries && !found.containsKey(from)) {
+            core.diagnostics().emit(DiagnosticEvent.Type.SECURITY_OVERLOAD, from.toString(),
+                    "discovery answer dropped; see ClientLimits discoveryEntries");
+            return;
+        }
+        core.diagnostics().count(DiagnosticEvent.Type.DISCOVERY);
+        found.put(from, entry.apply(from, identity));
     }
 
     private static DeviceIdentity read(Core core, InetSocketAddress from, byte[] octets, long context) {

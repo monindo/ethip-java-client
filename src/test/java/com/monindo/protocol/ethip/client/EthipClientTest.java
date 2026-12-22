@@ -329,6 +329,17 @@ class EthipClientTest {
     }
 
     @Test
+    @Requirement("REQ-DISC-006")
+    void closeFailsADiscoveryThatStillCollects() {
+        EthipClient other = EthipClient.builder().build();
+        other.connect();
+        var waiting = other.discover(device.udpAddress(), Duration.ofSeconds(30)).toCompletableFuture();
+        other.close();
+        assertThatThrownBy(() -> waiting.get(5, java.util.concurrent.TimeUnit.SECONDS))
+                .hasCauseInstanceOf(ConnectionClosedException.class);
+    }
+
+    @Test
     void argumentsAreChecked() {
         EthipClient.Builder b = EthipClient.builder();
         for (org.assertj.core.api.ThrowableAssert.ThrowingCallable bad : List

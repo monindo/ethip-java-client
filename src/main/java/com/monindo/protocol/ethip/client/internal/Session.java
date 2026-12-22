@@ -30,6 +30,7 @@ import java.util.function.Supplier;
 public final class Session {
 
     private static final long REGISTER_CONTEXT = 0;
+    private static final String QUEUE_FULL = "request queue full; see ClientLimits queuedRequestsPerConnection";
     private static final FramedTcp.Bounds BOUNDS =
             new FramedTcp.Bounds(Encapsulation.MAX_DATA_OCTETS, 1 << 18, Duration.ofSeconds(10));
 
@@ -121,9 +122,8 @@ public final class Session {
 
     private void enqueue(Pending<?> p) {
         if (queue.size() >= core.queued()) {
-            core.diagnostics().emit(DiagnosticEvent.Type.SECURITY_OVERLOAD, peer, "request queue full; see ClientLimits queuedRequestsPerConnection");
-            core.fail(p.future,
-                    new OverloadException("request queue full; see ClientLimits queuedRequestsPerConnection"));
+            core.diagnostics().emit(DiagnosticEvent.Type.SECURITY_OVERLOAD, peer, QUEUE_FULL);
+            core.fail(p.future, new OverloadException(QUEUE_FULL));
             return;
         }
         queue.add(p);
@@ -301,9 +301,7 @@ public final class Session {
         boolean wasReady = ready;
         reset();
         core.diagnostics().emit(DiagnosticEvent.Type.SESSION_CLOSED, peer, reason);
-        List<Pending<?>> sent = List.copyOf(flying);
-        flying.clear();
-        sent.forEach(p -> abandon(p, new ConnectionClosedException(reason)));
+        failFlying(new ConnectionClosedException(reason));
         if (wasReady) {
             pump();
         } else {
@@ -327,9 +325,7 @@ public final class Session {
         reset();
         old.close(reason);
         core.diagnostics().emit(DiagnosticEvent.Type.SESSION_CLOSED, peer, reason);
-        List<Pending<?>> sent = List.copyOf(flying);
-        flying.clear();
-        sent.forEach(p -> abandon(p, new ConnectionClosedException(reason)));
+        failFlying(new ConnectionClosedException(reason));
         pump();
     }
 
@@ -338,6 +334,14 @@ public final class Session {
         core.fail(p.future, failure);
     }
 
+    /** Fails the requests that were sent and wait for their reply. */
+    private void failFlying(EthipException failure) {
+        List<Pending<?>> sent = List.copyOf(flying);
+        flying.clear();
+        sent.forEach(p -> abandon(p, failure));
+    }
+
+    /** Fails the requests that were not sent yet. */
     private void failAll(EthipException failure) {
         List<Pending<?>> waiting = new ArrayList<>(queue);
         queue.clear();
@@ -353,9 +357,7 @@ public final class Session {
         }
         FramedTcp old = tcp;
         reset();
-        List<Pending<?>> sent = List.copyOf(flying);
-        flying.clear();
-        sent.forEach(p -> abandon(p, failure));
+        failFlying(failure);
         if (old != null) {
             old.close("client closed");
         }

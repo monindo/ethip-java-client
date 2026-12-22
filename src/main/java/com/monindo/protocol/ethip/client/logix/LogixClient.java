@@ -15,16 +15,20 @@ import com.monindo.protocol.ethip.client.ClientLimits;
 import com.monindo.protocol.ethip.client.MessageChannel;
 import com.monindo.protocol.ethip.client.ServiceReply;
 import com.monindo.protocol.ethip.client.ServiceRequest;
+import com.monindo.protocol.ethip.client.internal.EndableChannel;
 import com.monindo.protocol.ethip.client.internal.ReportingChannel;
 import com.monindo.protocol.ethip.codec.EPath;
 import com.monindo.protocol.ethip.codec.Octets;
 import com.monindo.protocol.ethip.codec.TagCodec;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Function;
@@ -40,9 +44,13 @@ import java.util.function.Function;
  *
  * <h2>Values</h2>
  * The client decodes the elementary types into {@link CipValue.Bool}, {@link CipValue.Integral} and
- * {@link CipValue.Floating}. It keeps a structure as octets in a {@link CipValue.Structure}: read its
- * {@link Template} to find the members. A value larger than one message is read with Read Tag Fragmented and
+ * {@link CipValue.Floating}. It keeps a structure as octets in a {@link CipValue.Structure}.
+ * {@link #readStructure(TagName)} gives the members by name instead. A value larger than one message is read with Read Tag Fragmented and
  * written with Write Tag Fragmented. The client rebuilds at most {@link ClientLimits#reassemblyOctets()} octets.
+ *
+ * <h2>Subscriptions</h2>
+ * {@link #subscribe(List, Duration, TagListener)} reads tags again and again and reports the changes. EtherNet/IP
+ * has no notification for a tag, so the client polls.
  *
  * <h2>Errors</h2>
  * The stages fail as the class description of {@link com.monindo.protocol.ethip.client.EthipClient} says. The
@@ -73,6 +81,13 @@ public final class LogixClient {
     private final ClientLimits limits;
     private final Map<Integer, Template> templates;
     private CipData lastToken;
+    /** Symbol types by scope (a program name, or empty), then by tag name. Guarded by {@code templates}. */
+    private final Map<String, Map<String, Integer>> symbols = names();
+
+    private static final int MAX_NESTING = 16;
+    private static final int MAX_SCOPES = 256;
+    private static final Duration SHORTEST_PERIOD = Duration.ofMillis(10);
+    private static final Duration LONGEST_PERIOD = Duration.ofDays(1);
 
     /**
      * Creates a tag client. Applications usually get one from
@@ -183,7 +198,8 @@ public final class LogixClient {
     private CompletionStage<TagValue> readRest(CipPath path, int count, TagCodec.Type type, Octets.Writer received,
             int fragments) {
         if (received.size() == 0 || received.size() > limits.reassemblyOctets() || fragments >= MAX_FRAGMENTS) {
-            throw new MalformedMessageException("fragmented value outside the bounds; see ClientLimits reassemblyOctets");
+            throw new MalformedMessageException(
+                    "fragmented value outside the bounds; see ClientLimits reassemblyOctets");
         }
         CipData data = new Octets.Writer().u16(count).u32(received.size()).toData();
         return send(TagCodec.READ_FRAGMENTED, path, data).thenCompose(reply -> {
@@ -274,6 +290,256 @@ public final class LogixClient {
             return readTag(name, 1).thenApply(v -> new TagResult(name, CipStatus.SUCCESS, Optional.of(v)));
         }
         return CompletableFuture.completedFuture(new TagResult(name, reply.status(), Optional.empty()));
+    }
+
+    // ---- structures
+
+    /**
+     * Reads one structure with its members by name. The first call for a tag also reads the tag list and the
+     * templates; the client keeps them. Reading never changes the controller.
+     * {@snippet class=JavadocSnippetsTest region=structures}
+     *
+     * <p>The tag list of a program uses a service that Rockwell does not document, so a tag of a program
+     * ({@code Program:Main.Pump}) depends on it. Module tags, with two colons in their name, are not supported.
+     *
+     * @param tag a structure tag, element or member, for example {@code Pump} or {@code Line.Pumps[2]}
+     * @return the structure; fails with {@link IllegalArgumentException} when the tag is not a structure or is not
+     *         in the tag list
+     */
+    public CompletionStage<LogixStructure> readStructure(TagName tag) {
+        return readStructures(tag, 1).thenApply(all -> all.get(0));
+    }
+
+    /**
+     * Reads elements of an array of structures. It behaves like {@link #readStructure(TagName)}.
+     *
+     * @param tag   array or first element
+     * @param count number of elements, 1 to 65535
+     * @return one structure for each element; unmodifiable
+     * @throws IllegalArgumentException if {@code count} is out of range
+     */
+    public CompletionStage<List<LogixStructure>> readStructures(TagName tag, int count) {
+        return readTag(tag, count).thenCompose(value -> {
+            if (!(value.elements().get(0) instanceof CipValue.Structure structure)) {
+                throw new IllegalArgumentException(tag + " is not a structure");
+            }
+            return decodeStructures(tag, structure).thenApply(all -> {
+                if (all.size() != count) {
+                    throw new MalformedMessageException("structure count differs");
+                }
+                return all;
+            });
+        });
+    }
+
+    /**
+     * Gives the members of a structure value that was read before, for example by a subscription or by
+     * {@link #readTags(List)}. It reads the tag list and the templates when the client does not have them.
+     *
+     * @param tag   the tag that the value comes from
+     * @param value the value of that tag
+     * @return one structure for each element in the value; unmodifiable
+     */
+    public CompletionStage<List<LogixStructure>> decodeStructures(TagName tag, CipValue.Structure value) {
+        Objects.requireNonNull(tag, "tag");
+        Objects.requireNonNull(value, "value");
+        return layoutOf(tag).thenCompose(layout -> {
+            if (layout.template().handle() == value.handle()) {
+                return CompletableFuture.completedFuture(layout);
+            }
+            // The program changed since the client read its lists.
+            forget();
+            return layoutOf(tag);
+        }).thenApply(layout -> split(layout, value));
+    }
+
+    /**
+     * Writes one whole structure. <b>This changes the controller.</b> Read it just before: the write replaces every
+     * member, so it undoes what the controller program changed since the read. Rockwell advises against whole
+     * writes of built-in, module-defined and add-on structures; write their members one by one.
+     *
+     * @param tag   the structure tag or element
+     * @param value the structure, from {@link #readStructure(TagName)} and {@link LogixStructure#with}
+     * @return completes when the controller has accepted the value
+     */
+    public CompletionStage<Void> writeStructure(TagName tag, LogixStructure value) {
+        return writeStructures(tag, value.value(), 1);
+    }
+
+    private static List<LogixStructure> split(StructureLayout layout, CipValue.Structure value) {
+        long size = layout.template().structureSize();
+        int length = value.data().length();
+        if (layout.template().handle() != value.handle() || size < 1 || length == 0 || length % size != 0) {
+            throw new MalformedMessageException("value does not fit the template of the tag");
+        }
+        byte[] octets = value.data().bytes();
+        List<LogixStructure> out = new ArrayList<>();
+        for (int at = 0; at < length; at += (int) size) {
+            out.add(new LogixStructure(layout, java.util.Arrays.copyOfRange(octets, at, at + (int) size)));
+        }
+        return List.copyOf(out);
+    }
+
+    private void forget() {
+        synchronized (templates) {
+            templates.clear();
+            symbols.clear();
+        }
+    }
+
+    /** Finds the template of a tag name: the tag in the tag list, then its members in the templates. */
+    private CompletionStage<StructureLayout> layoutOf(TagName tag) {
+        List<String> names = tag.segments().stream()
+                .filter(CipPath.Symbol.class::isInstance)
+                .map(s -> ((CipPath.Symbol) s).name())
+                .toList();
+        boolean scoped = names.size() > 1
+                && names.get(0).regionMatches(true, 0, ProgramTag.PREFIX, 0, ProgramTag.PREFIX.length());
+        String scope = scoped ? names.get(0).substring(ProgramTag.PREFIX.length()) : "";
+        int first = scoped ? 1 : 0;
+        return symbolType(scope, names.get(first)).thenCompose(type -> {
+            if ((type & 0x8000) == 0) {
+                throw new IllegalArgumentException(tag + " is not a structure");
+            }
+            return member(layout(type & 0x0FFF, new HashMap<>(), 0), names, first + 1, tag);
+        });
+    }
+
+    private static CompletionStage<StructureLayout> member(CompletionStage<StructureLayout> outer,
+            List<String> names, int next, TagName tag) {
+        if (next == names.size()) {
+            return outer;
+        }
+        return member(outer.thenApply(layout -> layout.member(names.get(next))
+                .filter(StructureLayout::isStructure)
+                .map(m -> layout.nested().get(StructureLayout.code(m)))
+                .orElseThrow(() -> new IllegalArgumentException(tag + " is not a structure"))), names, next + 1, tag);
+    }
+
+    private CompletionStage<Integer> symbolType(String scope, String name) {
+        synchronized (templates) {
+            Integer known = symbols.getOrDefault(scope, Map.of()).get(name);
+            if (known != null) {
+                return CompletableFuture.completedFuture(known);
+            }
+        }
+        CompletionStage<Map<String, Integer>> list = scope.isEmpty()
+                ? listTags(StructureTags.ALL).thenApply(tags -> {
+                    Map<String, Integer> types = names();
+                    tags.forEach(t -> types.put(t.name(), t.symbolType()));
+                    return types;
+                })
+                : listProgramTags(scope, StructureTags.ALL).thenApply(tags -> {
+                    Map<String, Integer> types = names();
+                    tags.forEach(t -> types.put(t.name(), t.symbolType()));
+                    return types;
+                });
+        return list.thenApply(types -> {
+            synchronized (templates) {
+                if (symbols.size() >= MAX_SCOPES) {
+                    symbols.clear();
+                }
+                symbols.put(scope, types);
+            }
+            Integer type = types.get(name);
+            if (type == null) {
+                throw new IllegalArgumentException("no tag " + name + " in the tag list");
+            }
+            return type;
+        });
+    }
+
+    /** A map by name; the names of a Logix controller ignore case. */
+    private static <T> Map<String, T> names() {
+        return new TreeMap<>(StructureLayout.NAMES);
+    }
+
+    /** Reads a template and the templates of its structure members. A null entry in {@code seen} is being read. */
+    private CompletionStage<StructureLayout> layout(int id, Map<Integer, StructureLayout> seen, int depth) {
+        if (seen.containsKey(id)) {
+            StructureLayout known = seen.get(id);
+            if (known == null) {
+                throw new MalformedMessageException("template holds itself");
+            }
+            return CompletableFuture.completedFuture(known);
+        }
+        if (depth >= MAX_NESTING || seen.size() >= limits.cachedTemplates() || id < 1) {
+            throw new MalformedMessageException("templates outside the bounds");
+        }
+        seen.put(id, null);
+        return readTemplate(id).thenCompose(template -> {
+            CompletionStage<Map<Integer, StructureLayout>> nested =
+                    CompletableFuture.completedFuture(new HashMap<>());
+            for (TemplateMember m : template.members()) {
+                if (StructureLayout.isStructure(m) && !StructureLayout.isHidden(m)) {
+                    int inner = StructureLayout.code(m);
+                    nested = nested.thenCompose(done -> layout(inner, seen, depth + 1).thenApply(l -> {
+                        done.put(inner, l);
+                        return done;
+                    }));
+                }
+            }
+            return nested.thenApply(done -> {
+                StructureLayout layout = new StructureLayout(template, Map.copyOf(done));
+                seen.put(id, layout);
+                return layout;
+            });
+        });
+    }
+
+    // ---- subscriptions
+
+    /**
+     * Reads tags again and again and reports what changed. It is the same as
+     * {@code subscribe(tags, period, 0, listener)}.
+     * {@snippet class=JavadocSnippetsTest region=subscribe}
+     *
+     * @param tags     tag names, one value each
+     * @param period   time from one read to the next, 10 ms to 1 day
+     * @param listener receives the changes
+     * @return the subscription; close it to stop the reads
+     * @throws IllegalArgumentException if there is no tag or more than {@link ClientLimits#tagsPerBrowse()}, or
+     *                                  {@code period} is out of range
+     */
+    public TagSubscription subscribe(List<TagName> tags, Duration period, TagListener listener) {
+        return subscribe(tags, period, 0, listener);
+    }
+
+    /**
+     * Reads tags again and again with {@link #readTags(List)} and reports what changed. The first read starts at
+     * once. Reading never changes the controller.
+     *
+     * <p>A subscription over a client of
+     * {@link com.monindo.protocol.ethip.client.EthipClient#logix(com.monindo.protocol.ethip.client.EthipTarget)
+     * EthipClient.logix(EthipTarget)} continues after a lost connection, and stops when the {@code EthipClient} is
+     * closed. Over a {@link com.monindo.protocol.ethip.client.CipConnection} that ended, it cannot continue: close
+     * the subscription and make a new one on a new connection.
+     *
+     * @param tags     tag names, one value each: an array name without an index gives its first element
+     * @param period   time from one read to the next, 10 ms to 1 day
+     * @param deadband a numeric value is reported when it differs from the last reported value by more than this;
+     *                 0 reports every change
+     * @param listener receives the changes
+     * @return the subscription; close it to stop the reads
+     * @throws IllegalArgumentException if there is no tag or more than {@link ClientLimits#tagsPerBrowse()}, or
+     *                                  {@code period} or {@code deadband} is out of range
+     */
+    public TagSubscription subscribe(List<TagName> tags, Duration period, double deadband, TagListener listener) {
+        List<TagName> names = List.copyOf(tags);
+        Objects.requireNonNull(listener, "listener");
+        if (names.isEmpty() || names.size() > limits.tagsPerBrowse()) {
+            throw new IllegalArgumentException("tag count out of range");
+        }
+        if (period.compareTo(SHORTEST_PERIOD) < 0 || period.compareTo(LONGEST_PERIOD) > 0) {
+            throw new IllegalArgumentException("period out of range");
+        }
+        if (!(deadband >= 0) || Double.isInfinite(deadband)) {
+            throw new IllegalArgumentException("deadband out of range");
+        }
+        TagSubscription subscription = new TagSubscription(this::readTags,
+                () -> channel instanceof EndableChannel c && c.ended(), names, period, deadband, listener);
+        subscription.schedule(0);
+        return subscription;
     }
 
     // ---- write
@@ -557,13 +823,9 @@ public final class LogixClient {
                 new CipPath.Logical(CipPath.LogicalType.INSTANCE, id)));
         CipData attributes = new Octets.Writer().u16(4).u16(1).u16(2).u16(4).u16(5).toData();
         return send(ServiceCode.GET_ATTRIBUTE_LIST.value(), path, attributes).thenCompose(reply -> {
-            long[] header = decoded(ServiceCode.GET_ATTRIBUTE_LIST.value(), reply, LogixClient::templateHeader);
-            long handle = header[0];
-            long members = header[1];
-            long size = header[2];
-            long length = header[3];
-            return definition(path, (int) length, new Octets.Writer(), 0).thenApply(octets -> {
-                Template t = decode(id, (int) handle, size, (int) members, octets);
+            TemplateHeader header = decoded(ServiceCode.GET_ATTRIBUTE_LIST.value(), reply, LogixClient::templateHeader);
+            return definition(path, header.definitionOctets(), new Octets.Writer(), 0).thenApply(octets -> {
+                Template t = decode(id, header, octets);
                 synchronized (templates) {
                     templates.put(id, t);
                 }
@@ -572,8 +834,11 @@ public final class LogixClient {
         });
     }
 
-    /** Handle, member count, structure size and definition length, from the attributes of a template. */
-    private static long[] templateHeader(ServiceReply reply) {
+    /** What the attributes of a template say about its definition. */
+    private record TemplateHeader(int handle, int members, long structureSize, int definitionOctets) {
+    }
+
+    private static TemplateHeader templateHeader(ServiceReply reply) {
         Octets.Reader r = Octets.Reader.of(reply.requireSuccess());
         if (r.u16() != 4) {
             throw new MalformedMessageException("template attributes missing");
@@ -586,7 +851,7 @@ public final class LogixClient {
         if (length <= 0 || length > MAX_DEFINITION_OCTETS || members < 1 || members * 8 > length) {
             throw new MalformedMessageException("template outside the bounds");
         }
-        return new long[] {handle, members, size, length};
+        return new TemplateHeader((int) handle, (int) members, size, (int) length);
     }
 
     private static long attribute(Octets.Reader r, int id, int size) {
@@ -620,7 +885,8 @@ public final class LogixClient {
         });
     }
 
-    private static Template decode(int id, int handle, long size, int count, CipData definition) {
+    private static Template decode(int id, TemplateHeader header, CipData definition) {
+        int count = header.members();
         Octets.Reader r = Octets.Reader.of(definition);
         int[] info = new int[count];
         int[] type = new int[count];
@@ -636,7 +902,8 @@ public final class LogixClient {
         for (int i = 0; i < count; i++) {
             members.add(new TemplateMember(text(r), type[i], info[i], offset[i]));
         }
-        return new Template(id, cut < 0 ? name : name.substring(0, cut), handle, size, members);
+        return new Template(id, cut < 0 ? name : name.substring(0, cut), header.handle(),
+                header.structureSize(), members);
     }
 
     /** A NUL-terminated string. */
@@ -669,6 +936,7 @@ public final class LogixClient {
             synchronized (templates) {
                 if (lastToken != null && !lastToken.equals(token)) {
                     templates.clear();
+                    symbols.clear();
                 }
                 lastToken = token;
             }

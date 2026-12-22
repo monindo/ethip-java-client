@@ -33,6 +33,7 @@ class DocsConsistencyTest {
             "docs/how-to/report-a-protocol-anomaly.md",
             "docs/how-to/use-a-class3-connection.md",
             "docs/how-to/use-the-async-api.md",
+            "docs/how-to/watch-tags.md",
             "docs/tutorials/first-io-connection.md",
             "docs/tutorials/first-steps.md",
             "docs/reference/api-overview.md",

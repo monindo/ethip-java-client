@@ -26,6 +26,8 @@ import com.monindo.protocol.ethip.client.ServiceReply;
 import com.monindo.protocol.ethip.client.ServiceRequest;
 import com.monindo.protocol.ethip.client.docs.examples.ControllerDevice;
 import com.monindo.protocol.ethip.client.logix.LogixClient;
+import com.monindo.protocol.ethip.client.logix.LogixStructure;
+import com.monindo.protocol.ethip.client.logix.TagSubscription;
 import com.monindo.protocol.ethip.client.logix.TagInfo;
 import com.monindo.protocol.ethip.client.logix.TagResult;
 import com.monindo.protocol.ethip.client.logix.Template;
@@ -41,6 +43,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.junit.jupiter.api.Test;
@@ -219,6 +223,55 @@ class JavadocSnippetsTest {
         assertThat(results.get(1).status().general()).isEqualTo(5);
     }
 
+    private void structures() {
+        // @start region=structures
+        LogixStructure pump = logix.readStructure(new TagName("Pump")).toCompletableFuture().join();
+        long speed = pump.integer("Speed");
+        boolean running = pump.bool("Running");
+
+        // with() gives a copy: nothing is sent until writeStructure
+        LogixStructure slower = pump.with("Speed", 900);
+        logix.writeStructure(new TagName("Pump"), slower).toCompletableFuture().join();
+        // @end
+        assertThat(speed).isEqualTo(1_500);
+        assertThat(running).isTrue();
+        assertThat(slower.integer("Speed")).isEqualTo(900);
+        assertThat(pump.integer("Speed")).isEqualTo(1_500);
+    }
+
+    record Pump(boolean running, int speed) {
+    }
+
+    private void records() {
+        LogixStructure structure = logix.readStructure(new TagName("Pump")).toCompletableFuture().join();
+        // @start region=records
+        // record Pump(boolean running, int speed) {}
+        Pump pump = structure.as(Pump.class);
+        LogixStructure changed = structure.with(new Pump(false, 900));
+        // @end
+        assertThat(pump).isEqualTo(new Pump(true, 1_500));
+        assertThat(changed.as(Pump.class)).isEqualTo(new Pump(false, 900));
+    }
+
+    private void subscribe() throws InterruptedException {
+        CountDownLatch first = new CountDownLatch(1);
+        // @start region=subscribe
+        List<TagName> tags = List.of(new TagName("Counter"), new TagName("Setpoint"));
+        TagSubscription subscription = logix.subscribe(tags, Duration.ofMillis(500), changes -> {
+            for (TagResult change : changes) {
+                seen.add(change.name() + " = " + change.value());
+            }
+            // @replace substring="first.countDown();" replacement="" :
+            first.countDown();
+        });
+        // later, when you do not need the values any more: subscription.close();
+        // @end
+        assertThat(first.await(20, TimeUnit.SECONDS)).isTrue();
+        assertThat(subscription.isActive()).isTrue();
+        subscription.close();
+        assertThat(subscription.isActive()).isFalse();
+    }
+
     private void browse() {
         // @start region=browse
         List<TagInfo> tags = logix.listTags().toCompletableFuture().join();
@@ -270,7 +323,7 @@ class JavadocSnippetsTest {
     }
 
     @Test
-    void theExamplesRun() throws IOException {
+    void theExamplesRun() throws IOException, InterruptedException {
         try (ControllerDevice controller = new ControllerDevice()) {
             quickStart(controller.target());
             client = ControllerDevice.client();
@@ -283,6 +336,9 @@ class JavadocSnippetsTest {
             connection();
             tags();
             browse();
+            structures();
+            records();
+            subscribe();
             pccc(controller.target());
             discover(controller.device.udpAddress());
             client.close();

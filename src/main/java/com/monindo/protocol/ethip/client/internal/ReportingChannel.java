@@ -10,29 +10,35 @@ import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletionStage;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /**
- * A channel of the client when anomaly reports are on. The Logix and PCCC clients decode the service data of a reply
- * after the channel gives it; through this channel, a reply that does not decode gives a report too.
+ * The channel that the Logix and PCCC clients of an {@code EthipClient} use. It tells when the client is closed. Those
+ * clients decode the service data of a reply after the channel gives it; with anomaly reports on, a reply that does
+ * not decode gives a report too.
  */
-public final class ReportingChannel implements MessageChannel {
+public final class ReportingChannel implements EndableChannel {
 
     private final MessageChannel channel;
     private final AnomalyReports reports;
     private final InetSocketAddress peer;
+    private final BooleanSupplier closed;
 
     /**
-     * A channel that reports the replies that do not decode.
+     * A channel of a client.
      *
      * @param channel the channel that sends the requests
-     * @param reports the anomaly reports
+     * @param reports the anomaly reports, or null when they are off
      * @param peer the device, or null when the channel does not tell it
+     * @param closed whether the client is closed
      */
-    public ReportingChannel(MessageChannel channel, AnomalyReports reports, InetSocketAddress peer) {
+    public ReportingChannel(MessageChannel channel, AnomalyReports reports, InetSocketAddress peer,
+            BooleanSupplier closed) {
         this.channel = Objects.requireNonNull(channel, "channel");
-        this.reports = Objects.requireNonNull(reports, "reports");
+        this.reports = reports;
         this.peer = peer;
+        this.closed = Objects.requireNonNull(closed, "closed");
     }
 
     @Override
@@ -43,6 +49,11 @@ public final class ReportingChannel implements MessageChannel {
     @Override
     public CompletionStage<List<ServiceReply>> sendAll(List<ServiceRequest> requests) {
         return channel.sendAll(requests);
+    }
+
+    @Override
+    public boolean ended() {
+        return closed.getAsBoolean();
     }
 
     @Override

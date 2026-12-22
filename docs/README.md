@@ -23,7 +23,8 @@ This library is the client (originator) of a Java library for EtherNet/IP and CI
 |---|---|---|
 | [how-to/discover-devices.md](how-to/discover-devices.md) | How-to guide | Find devices on a network |
 | [how-to/read-and-write-tags.md](how-to/read-and-write-tags.md) | How-to guide | Connect, read, write and list tags |
-| [how-to/read-structures.md](how-to/read-structures.md) | How-to guide | Templates, structures and bits |
+| [how-to/read-structures.md](how-to/read-structures.md) | How-to guide | Structures by member name, templates and bits |
+| [how-to/watch-tags.md](how-to/watch-tags.md) | How-to guide | Get tag values when they change |
 | [how-to/read-pccc.md](how-to/read-pccc.md) | How-to guide | SLC 500, MicroLogix and PLC-5 data |
 | [how-to/read-and-write-attributes.md](how-to/read-and-write-attributes.md) | How-to guide | The CIP object services |
 | [how-to/use-a-class3-connection.md](how-to/use-a-class3-connection.md) | How-to guide | Connected explicit messages |

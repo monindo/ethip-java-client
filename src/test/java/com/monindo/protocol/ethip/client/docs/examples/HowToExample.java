@@ -28,6 +28,9 @@ import com.monindo.protocol.ethip.client.EthipTarget;
 import com.monindo.protocol.ethip.client.ServiceReply;
 import com.monindo.protocol.ethip.client.ServiceRequest;
 import com.monindo.protocol.ethip.client.logix.LogixClient;
+import com.monindo.protocol.ethip.client.logix.TagSubscription;
+import com.monindo.protocol.ethip.client.logix.TagListener;
+import com.monindo.protocol.ethip.client.logix.LogixStructure;
 import com.monindo.protocol.ethip.client.logix.ProgramTag;
 import com.monindo.protocol.ethip.client.logix.SymbolInstance;
 import com.monindo.protocol.ethip.client.logix.TagInfo;
@@ -191,6 +194,69 @@ class HowToExample {
         bytes[(int) speed.offset()] = 100;
         logix.writeStructures(new TagName("Pump"), new CipValue.Structure(value.handle(), CipData.of(bytes)), 1)
                 .toCompletableFuture().join();
+    }
+
+    private void byName() {
+        LogixClient logix = client.logix(target);
+        LogixStructure pump = logix.readStructure(new TagName("Pump")).toCompletableFuture().join();
+        long rpm = pump.integer("Speed");
+        boolean running = pump.bool("Running");
+        System.out.println(pump.typeName() + " " + pump.toMap());
+        assertThat(rpm).isEqualTo(1_500);
+        assertThat(running).isTrue();
+        logix.writeStructure(new TagName("Pump"), pump.with("Speed", 900)).toCompletableFuture().join();
+        useARecord(pump);
+    }
+
+    private void useARecord(LogixStructure pump) {
+        record Motor(boolean running, int speed) {
+        }
+        Motor motor = pump.as(Motor.class);
+        LogixStructure slower = pump.with(new Motor(true, 900));
+        assertThat(motor.speed()).isEqualTo(1_500);
+        assertThat(slower.integer("Speed")).isEqualTo(900);
+    }
+
+    // ---- watch-tags.md
+
+    private void watchTags() {
+        LogixClient logix = client.logix(target);
+        List<TagName> tags = List.of(new TagName("Counter"), new TagName("Setpoint"));
+        TagListener listener = new TagListener() {
+            @Override
+            public void changed(List<TagResult> changes) {
+                for (TagResult change : changes) {
+                    System.out.println(change.name() + " " + change.status() + " " + change.value());
+                }
+            }
+
+            @Override
+            public void failed(Throwable cause) {
+                System.out.println("The values are stale: " + cause.getMessage());
+            }
+
+            @Override
+            public void recovered() {
+                System.out.println("The values are current again.");
+            }
+        };
+        TagSubscription subscription = logix.subscribe(tags, Duration.ofSeconds(1), 0.5, listener);
+        subscription.close();
+    }
+
+    private void decodeChanges() {
+        LogixClient logix = client.logix(target);
+        TagSubscription subscription = logix.subscribe(List.of(new TagName("Pump")), Duration.ofSeconds(1),
+                changes -> {
+                    for (TagResult change : changes) {
+                        if (change.value().isPresent()
+                                && change.value().get().elements().get(0) instanceof CipValue.Structure value) {
+                            logix.decodeStructures(change.name(), value)
+                                    .thenAccept(pumps -> System.out.println(pumps.get(0).toMap()));
+                        }
+                    }
+                });
+        subscription.close();
     }
 
     private void bits() {
@@ -389,6 +455,9 @@ class HowToExample {
             severalInOne();
             class3();
             structures();
+            byName();
+            watchTags();
+            decodeChanges();
             bits();
             causes();
             count();

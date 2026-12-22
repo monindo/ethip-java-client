@@ -56,15 +56,18 @@ public final class IoEngine {
             BiConsumer<CipData, Boolean> onInput, Consumer<String> onEnded, Runnable onTimeout) {
     }
 
+    /** The input data with the run bit that came with it. */
+    private record Input(CipData data, boolean run) {
+    }
+
     /** One running connection. */
     public final class Link {
 
         private final Setup setup;
         private volatile CipData output;
         private volatile boolean run;
-        private volatile CipData input;
+        private volatile Input input;
         private final AtomicLong accepted = new AtomicLong();
-        private volatile boolean inputRun;
         private volatile boolean notificationPending;
         private Cycle cycle;
         private Watchdog watchdog;
@@ -73,8 +76,7 @@ public final class IoEngine {
         private boolean received;
         private volatile boolean ended;
         // Read on the callback executor.
-        private CipData delivered;
-        private boolean deliveredRun;
+        private Input delivered;
 
         private Link(Setup setup) {
             this.setup = setup;
@@ -118,7 +120,8 @@ public final class IoEngine {
          * @return the input data
          */
         public CipData input() {
-            return input;
+            Input last = input;
+            return last == null ? null : last.data();
         }
 
         /**
@@ -143,9 +146,12 @@ public final class IoEngine {
             cycle.cancel();
             watchdog.cancel();
             forget(this);
-            core.diagnostics().emit(DiagnosticEvent.Type.CONNECTION_CLOSED, setup.target().getAddress().getHostAddress(),
-                    "class 1 " + reason);
+            core.diagnostics().emit(DiagnosticEvent.Type.CONNECTION_CLOSED, host(), "class 1 " + reason);
             core.complete(() -> setup.onEnded().accept(reason));
+        }
+
+        private String host() {
+            return setup.target().getAddress().getHostAddress();
         }
 
         private void produce() {
@@ -166,8 +172,7 @@ public final class IoEngine {
         private void consume(IoDatagram d) {
             int header = setup.inputRunIdle() ? IoDatagram.RUN_IDLE_OCTETS : 0;
             if (d.body().length() != header + setup.inputSize()) {
-                core.diagnostics().emit(DiagnosticEvent.Type.SECURITY_MALFORMED, setup.target().getAddress().getHostAddress(),
-                        "I/O data size");
+                core.diagnostics().emit(DiagnosticEvent.Type.SECURITY_MALFORMED, host(), "I/O data size");
                 return;
             }
             if (received && !IoDatagram.isAfter(d.sequence(), sequence)) {
@@ -182,10 +187,9 @@ public final class IoEngine {
             boolean running = header == 0 || (d.body().unsigned(0, 4) & 1) != 0;
             Octets.Reader r = Octets.Reader.of(d.body());
             r.skip(header);
-            CipData data = r.rest();
-            if (first || running != inputRun || !data.equals(input)) {
-                inputRun = running;
-                input = data;
+            Input next = new Input(r.rest(), running);
+            if (first || !next.equals(input)) {
+                input = next;
                 if (!notificationPending) {
                     notificationPending = true;
                     core.complete(this::deliver);
@@ -196,12 +200,10 @@ public final class IoEngine {
         /** Callback executor. */
         private void deliver() {
             notificationPending = false;
-            CipData data = input;
-            boolean running = inputRun;
-            if (running != deliveredRun || !data.equals(delivered)) {
-                delivered = data;
-                deliveredRun = running;
-                setup.onInput().accept(data, running);
+            Input last = input;
+            if (!last.equals(delivered)) {
+                delivered = last;
+                setup.onInput().accept(last.data(), last.run());
             }
         }
     }

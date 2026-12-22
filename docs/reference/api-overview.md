@@ -23,7 +23,9 @@ Reference. The exported types. The Javadoc of each type gives the details.
 
 | Type | Role | Main members |
 |---|---|---|
-| `LogixClient` | tag services over a channel | `readTag`, `readTags`, `writeTag`, `writeStructures`, `readModifyWrite`, `listTags`, `listPrograms`, `listProgramTags`, `StructureTags`, `readTemplate`, `changeToken` |
+| `LogixClient` | tag services over a channel | `readTag`, `readTags`, `writeTag`, `writeStructures`, `readModifyWrite`, `listTags`, `listPrograms`, `listProgramTags`, `readStructure`, `readStructures`, `writeStructure`, `decodeStructures`, `subscribe`, `StructureTags`, `readTemplate`, `changeToken` |
+| `LogixStructure` | one structure with members by name | `get`, `bool`, `integer`, `real`, `text`, `structure`, `with`, `toMap` |
+| `TagSubscription`, `TagListener` | tags read again and again, changes reported | `close`, `isActive`; `changed`, `failed`, `recovered` |
 | `SymbolInstance` | a tag address by symbol instance | `of`, `element`, `member`, `segments` |
 | `TagInfo` | one tag of the list | `name`, `instanceId`, `symbolType`, `isStructure`, `dimensions`, `templateId`, `type` |
 | `ProgramTag` | one tag of a program (not official, existing practice) | `program`, `name`, `symbolType`, `tagName`, `isStructure`, `dimensions`, `templateId`, `type` |

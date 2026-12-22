@@ -39,6 +39,12 @@ body:
       label: "Firmware or software revision"
       description: "The firmware or software revision of the device that sent the message."
   - type: textarea
+    id: probe
+    attributes:
+      label: "Probe report (optional)"
+      description: "If you use the ethip command: the file of `ethip probe DEVICE --file probe.json`. Read it first."
+      render: json
+  - type: textarea
     id: context
     attributes:
       label: "What happened"

@@ -26,7 +26,6 @@ import com.monindo.protocol.ethip.codec.EPath;
 import com.monindo.protocol.ethip.codec.Encapsulation;
 import com.monindo.protocol.ethip.codec.IdentityItem;
 import com.monindo.protocol.ethip.codec.MessageRouter;
-import com.monindo.protocol.ethip.codec.MultipleService;
 import com.monindo.protocol.ethip.codec.Octets;
 import com.monindo.protocol.ethip.diagnostics.DiagnosticEvent;
 import com.monindo.protocol.ethip.diagnostics.DiagnosticListener;
@@ -53,8 +52,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * An EtherNet/IP originator: the client that sends requests to devices. One client talks to at most
@@ -134,8 +135,6 @@ public final class EthipClient implements AutoCloseable {
     private static final int IO_PORT = 2222;
     private static final Set<Integer> IDEMPOTENT = Set.of(0x01, 0x03, 0x0E, 0x4C, 0x52, 0x55);
     private static final int SERVICE_NOT_SUPPORTED = 0x08;
-    private static final int CONNECTION_FAILURE = 0x01;
-    private static final int DUPLICATE_CONNECTION = 0x0100;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final int MAX_IDENTITIES = 256;
 
@@ -150,6 +149,7 @@ public final class EthipClient implements AutoCloseable {
     private ExecutorService ownCallbacks;
     private Diagnostics diagnostics;
     private volatile IoEngine io;
+    private volatile Discovery discovery;
     private boolean closed;
 
     private EthipClient(Builder config) {
@@ -357,6 +357,7 @@ public final class EthipClient implements AutoCloseable {
                 config.limits.requestTimeout(), config.limits.requestsInFlightPerConnection(),
                 config.limits.queuedRequestsPerConnection(), anomalies);
         io = new IoEngine(core, config.ioLocalPort, config.ioRemotePort);
+        discovery = new Discovery(core);
     }
 
     /**
@@ -374,6 +375,7 @@ public final class EthipClient implements AutoCloseable {
             try {
                 core.loop().execute(() -> {
                     engine().close();
+                    discovery().close();
                     sessions.values().forEach(Session::close);
                 });
             } catch (RejectedExecutionException e) {
@@ -492,16 +494,28 @@ public final class EthipClient implements AutoCloseable {
     }
 
     private CompletableFuture<ServiceReply> unconnected(Session session, int service, CipData message) {
+        return sendRrData(session, () -> message, (r, items) -> {
+            // A routing failure answers with the service code of Unconnected_Send.
+            boolean routing = r.service() == ConnectionManager.UNCONNECTED_SEND && !r.status().isSuccess();
+            return r.service() == service || routing ? new ServiceReply(r.status(), r.data()) : null;
+        });
+    }
+
+    /**
+     * Sends one Message Router request in SendRRData.
+     *
+     * @param message builds the request when the session sends it, on the loop thread
+     * @param match   reads the reply and its items; {@code null} means that the reply is for another request
+     */
+    private <T> CompletableFuture<T> sendRrData(Session session, Supplier<CipData> message,
+            BiFunction<MessageRouter.Reply, List<Cpf.Item>, T> match) {
         return session.submit(Encapsulation.SEND_RR_DATA,
-                () -> Cpf.unconnected(RR_TIMEOUT_SECONDS, message), (reply, context) -> {
+                () -> Cpf.unconnected(RR_TIMEOUT_SECONDS, message.get()), (reply, context) -> {
                     if (reply.senderContext() != context) {
                         return null;
                     }
-                    MessageRouter.Reply r = parseReply(Cpf.unconnectedData(Cpf.parseMessage(reply.data())),
-                            session.peer());
-                    // A routing failure answers with the service code of Unconnected_Send.
-                    boolean routing = r.service() == ConnectionManager.UNCONNECTED_SEND && !r.status().isSuccess();
-                    return r.service() == service || routing ? new ServiceReply(r.status(), r.data()) : null;
+                    List<Cpf.Item> items = Cpf.parseMessage(reply.data());
+                    return match.apply(parseReply(Cpf.unconnectedData(items), session.peer()), items);
                 });
     }
 
@@ -536,7 +550,8 @@ public final class EthipClient implements AutoCloseable {
      *
      * @param destination a device, or a broadcast address with {@link EthipTarget#DEFAULT_PORT}
      * @param window      how long to collect, more than 0 and at most one minute
-     * @return the devices that answered, after the window; at most {@link ClientLimits#discoveryEntries()}
+     * @return the devices that answered, after the window; at most {@link ClientLimits#discoveryEntries()}. It
+     *         fails with {@link ConnectionClosedException} when the client closes first or cannot send.
      * @throws IllegalArgumentException if {@code window} is out of range
      * @throws IllegalStateException    before {@link #connect()}
      */
@@ -545,11 +560,19 @@ public final class EthipClient implements AutoCloseable {
         if (window.isNegative() || window.isZero() || window.compareTo(Duration.ofMinutes(1)) > 0) {
             throw new IllegalArgumentException("window out of range");
         }
-        return Discovery.run(core(), destination, window, config.limits.discoveryEntries(),
+        return discovery().run(destination, window, config.limits.discoveryEntries(),
                 RANDOM.nextLong(), (source, identity) -> {
                     remember(source, identity);
                     return new DiscoveredDevice(source, identity);
                 });
+    }
+
+    private Discovery discovery() {
+        Discovery d = discovery;
+        if (d == null) {
+            throw new IllegalStateException("call connect() first");
+        }
+        return d;
     }
 
     /** Keeps the identity of a device for the anomaly reports, when they are on. */
@@ -707,16 +730,10 @@ public final class EthipClient implements AutoCloseable {
         int service = large ? ConnectionManager.LARGE_FORWARD_OPEN : ConnectionManager.FORWARD_OPEN;
         CipData message = MessageRouter.request(service, ConnectionManager.PATH, ConnectionManager.encode(request));
         int[] generation = new int[1];
-        CompletableFuture<ServiceReply> sent = session.submit(Encapsulation.SEND_RR_DATA, () -> {
+        CompletableFuture<ServiceReply> sent = sendRrData(session, () -> {
             generation[0] = session.generation();
-            return Cpf.unconnected(RR_TIMEOUT_SECONDS, message);
-        }, (reply, context) -> {
-            if (reply.senderContext() != context) {
-                return null;
-            }
-            MessageRouter.Reply r = parseReply(Cpf.unconnectedData(Cpf.parseMessage(reply.data())), session.peer());
-            return r.service() == service ? new ServiceReply(r.status(), r.data()) : null;
-        });
+            return message;
+        }, (r, items) -> r.service() == service ? new ServiceReply(r.status(), r.data()) : null);
         return sent.thenCompose(reply -> {
             CipStatus status = reply.status();
             if (status.isSuccess()) {
@@ -733,8 +750,8 @@ public final class EthipClient implements AutoCloseable {
             if (large && status.general() == SERVICE_NOT_SUPPORTED) {
                 return open(session, options.withSize(FALLBACK_SIZE), path, newSerialOnDuplicate);
             }
-            if (newSerialOnDuplicate && status.general() == CONNECTION_FAILURE
-                    && status.extended().contains(DUPLICATE_CONNECTION)) {
+            if (newSerialOnDuplicate && status.general() == ConnectionManager.CONNECTION_FAILURE
+                    && status.extended().contains(ConnectionManager.CONNECTION_IN_USE)) {
                 return open(session, options, path, false);
             }
             throw new CompletionException(KeyRefusal.of(status, options.key(), "ConnectionOptions.withKey", sink(),
@@ -828,16 +845,11 @@ public final class EthipClient implements AutoCloseable {
                 config.vendorId, config.originatorSerial);
         IoOpen open = new IoOpen(target, options, triad, RANDOM.nextInt() & 0xFFFF_FFFFL);
         IoEngine engine = engine();
-        CompletableFuture<IoResult> sent = session.submit(Encapsulation.SEND_RR_DATA, () -> {
+        CompletableFuture<IoResult> sent = sendRrData(session, () -> {
             // Before the request: the port must be free, and the data of the device must find it open.
             engine.prepare();
-            return Cpf.unconnected(RR_TIMEOUT_SECONDS, open.message());
-        }, (reply, context) -> {
-            if (reply.senderContext() != context) {
-                return null;
-            }
-            List<Cpf.Item> items = Cpf.parseMessage(reply.data());
-            MessageRouter.Reply r = parseReply(Cpf.unconnectedData(items), session.peer());
+            return open.message();
+        }, (r, items) -> {
             if (r.service() != open.service()) {
                 return null;
             }
@@ -921,10 +933,10 @@ public final class EthipClient implements AutoCloseable {
     private MessageChannel reporting(MessageChannel channel, InetSocketAddress peer) {
         Objects.requireNonNull(channel, "channel");
         Core c = core;
-        if (c == null || c.anomalies() == null || channel instanceof ReportingChannel) {
+        if (channel instanceof ReportingChannel) {
             return channel;
         }
-        return new ReportingChannel(channel, c.anomalies(), peer);
+        return new ReportingChannel(channel, c == null ? null : c.anomalies(), peer, this::isClosed);
     }
 
     private static InetSocketAddress peer(MessageChannel channel) {
