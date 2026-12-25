@@ -3,6 +3,26 @@
 The changes in each released version of this library, the most recent first. Each version also has a release page on
 GitHub, with how to get the files and how to verify them.
 
+## 0.2.0 - 2026-12-25
+
+- Security: `LogixStructure.toMap()` refuses a structure whose members overlap too much. Before, a hostile device could
+  make it use memory and time without a limit.
+- Security: the client drops a connection that is not ready after three request timeouts. Before, a silent device could
+  hold it open while new requests came.
+- Changed behaviour: a finite number that is too large for a REAL, such as `1e39`, is refused with
+  `IllegalArgumentException`. Before, the device received infinity.
+- Changed behaviour: `LogixStructure.with` and `as` refuse a finite number that does not fit the member or the record
+  component.
+- Fix: `readTags` splits a packet when the device says that its answer is too large. Before, the whole read failed.
+- Fix: `readTags` reads a tag alone when its value has no room in the packet. If the device refuses it again, only that
+  tag fails.
+- Fix: the calls of an `IoListener` for one connection come one at a time and in order. `ended` is the last call.
+- Fix: an exception in an `IoListener` does not stop the connection. The client reports it as a `HANDLER_ERROR` event.
+- Fix: when the device accepts an I/O connection that the client cannot use, the client asks the device to close it.
+- Fix: `close()` no longer waits for a callback that calls `statistics()`.
+- Fix: the structure methods read the tag list again, once, when a tag became a structure after a program change.
+- No type or method was added or removed.
+
 ## 0.1.3 - 2026-12-22
 
 - New: structures by member name. `LogixClient` has `readStructure`, `readStructures`, `writeStructure` and
@@ -18,7 +38,6 @@ GitHub, with how to get the files and how to verify them.
   the same. Maven Central does not get this version.
 - The README links to the Javadoc and the SBOM on `https://maven.monindo.com`. It tells how to verify a signature.
 - The "Protocol anomaly" issue form has a new optional field for the report of `ethip probe`.
-- The README announces a commercial licence, available from February 2027.
 
 ## 0.1.2 - 2026-12-19
 

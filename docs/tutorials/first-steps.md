@@ -41,7 +41,7 @@ Then add the dependency:
 <dependency>
     <groupId>com.monindo.protocol</groupId>
     <artifactId>ethip-client</artifactId>
-    <version>0.1.3</version>
+    <version>0.2.0</version>
 </dependency>
 ```
 
@@ -195,4 +195,4 @@ Answers: your program; class, instance and attribute; because the device may hav
 
 - Exchange data many times a second: [First I/O connection](first-io-connection.md).
 - Understand the bytes: [EtherNet/IP and CIP](../explanation/ethernet-ip-and-cip.md).
-- Do one task: the [how-to guides](../README.md#do-a-task).
+- Do one task: the [how-to guides](../README.md#how-to-guides).

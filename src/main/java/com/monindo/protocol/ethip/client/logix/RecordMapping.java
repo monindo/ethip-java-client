@@ -73,7 +73,8 @@ final class RecordMapping {
                     return n.byteValue();
                 }
             }
-            if (value instanceof Double d && box == Float.class) {
+            if (value instanceof Double d && box == Float.class
+                    && (!Double.isFinite(d) || Float.isFinite(d.floatValue()))) {
                 return d.floatValue();
             }
         }

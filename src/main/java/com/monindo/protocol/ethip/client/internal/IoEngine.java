@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -68,15 +69,20 @@ public final class IoEngine {
         private volatile boolean run;
         private volatile Input input;
         private final AtomicLong accepted = new AtomicLong();
-        private volatile boolean notificationPending;
+        /** Whether a task that tells the application waits or runs. One at a time keeps the order of the calls. */
+        private final AtomicBoolean telling = new AtomicBoolean();
+        /** Whether the application does not know everything yet. */
+        private volatile boolean news;
+        private volatile String endReason;
         private Cycle cycle;
         private Watchdog watchdog;
         private long sent;
         private long sequence;
         private boolean received;
         private volatile boolean ended;
-        // Read on the callback executor.
+        // Used by the task that tells the application only.
         private Input delivered;
+        private boolean endTold;
 
         private Link(Setup setup) {
             this.setup = setup;
@@ -147,7 +153,8 @@ public final class IoEngine {
             watchdog.cancel();
             forget(this);
             core.diagnostics().emit(DiagnosticEvent.Type.CONNECTION_CLOSED, host(), "class 1 " + reason);
-            core.complete(() -> setup.onEnded().accept(reason));
+            endReason = reason;
+            inform();
         }
 
         private String host() {
@@ -190,20 +197,38 @@ public final class IoEngine {
             Input next = new Input(r.rest(), running);
             if (first || !next.equals(input)) {
                 input = next;
-                if (!notificationPending) {
-                    notificationPending = true;
-                    core.complete(this::deliver);
-                }
+                inform();
             }
         }
 
-        /** Callback executor. */
-        private void deliver() {
-            notificationPending = false;
-            Input last = input;
-            if (!last.equals(delivered)) {
-                delivered = last;
-                setup.onInput().accept(last.data(), last.run());
+        private void inform() {
+            news = true;
+            if (telling.compareAndSet(false, true)) {
+                core.complete(this::tell);
+            }
+        }
+
+        /** Callback executor: the last input, then the end. */
+        private void tell() {
+            try {
+                // Before the values are read: a later change sets it again.
+                news = false;
+                String reason = endReason;
+                Input last = input;
+                if (last != null && !endTold && !last.equals(delivered)) {
+                    delivered = last;
+                    core.guard(() -> setup.onInput().accept(last.data(), last.run()));
+                }
+                if (reason != null && !endTold) {
+                    endTold = true;
+                    core.guard(() -> setup.onEnded().accept(reason));
+                }
+            } finally {
+                telling.set(false);
+                if (news && telling.compareAndSet(false, true)) {
+                    // A new task, so that a slow listener does not keep the thread from the other callbacks.
+                    core.complete(this::tell);
+                }
             }
         }
     }

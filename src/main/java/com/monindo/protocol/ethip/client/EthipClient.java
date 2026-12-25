@@ -8,6 +8,7 @@ import com.monindo.protocol.ethip.CipStatus;
 import com.monindo.protocol.ethip.ClassId;
 import com.monindo.protocol.ethip.ConnectionClosedException;
 import com.monindo.protocol.ethip.DeviceIdentity;
+import com.monindo.protocol.ethip.EthipException;
 import com.monindo.protocol.ethip.EthipTimeoutException;
 import com.monindo.protocol.ethip.InstanceId;
 import com.monindo.protocol.ethip.MalformedMessageException;
@@ -147,10 +148,11 @@ public final class EthipClient implements AutoCloseable {
     private final Map<InetAddress, AnomalyReports.PeerIdentity> identities = new ConcurrentHashMap<>();
     private volatile Core core;
     private ExecutorService ownCallbacks;
-    private Diagnostics diagnostics;
+    // Volatile, not read under the lock: close() holds the lock while it waits for the I/O thread, which reads both.
+    private volatile Diagnostics diagnostics;
     private volatile IoEngine io;
     private volatile Discovery discovery;
-    private boolean closed;
+    private volatile boolean closed;
 
     private EthipClient(Builder config) {
         this.config = config;
@@ -393,8 +395,9 @@ public final class EthipClient implements AutoCloseable {
      *
      * @return a snapshot; all counts are 0 before {@link #connect()}
      */
-    public synchronized Statistics statistics() {
-        return diagnostics == null ? new Statistics(Map.of()) : diagnostics.statistics();
+    public Statistics statistics() {
+        Diagnostics d = diagnostics;
+        return d == null ? new Statistics(Map.of()) : d.statistics();
     }
 
     private Core core() {
@@ -489,7 +492,7 @@ public final class EthipClient implements AutoCloseable {
         return result;
     }
 
-    private synchronized boolean isClosed() {
+    private boolean isClosed() {
         return closed;
     }
 
@@ -770,7 +773,7 @@ public final class EthipClient implements AutoCloseable {
         return f instanceof CompletionException && f.getCause() != null ? f.getCause() : f;
     }
 
-    private synchronized Diagnostics sink() {
+    private Diagnostics sink() {
         return diagnostics;
     }
 
@@ -829,7 +832,8 @@ public final class EthipClient implements AutoCloseable {
      * @param listener receives the input data and the end of the connection, on the callback executor
      * @return the connection, once the device has accepted it; fails with {@link CipException} when the device
      *         refuses, with the reason in the extended status, and with {@link ConnectionClosedException} when
-     *         the client cannot open its UDP port
+     *         the client cannot open its UDP port or join the multicast group. When the device has accepted the
+     *         connection and the client cannot use it, the client asks the device to close it.
      * @throws IllegalStateException before {@link #connect()}, or without
      *                               {@link Builder#originator(int, long) originator}
      */
@@ -857,8 +861,14 @@ public final class EthipClient implements AutoCloseable {
                 return new IoResult(r.status(), null);
             }
             // On the I/O thread, so that no data of the device arrives before the client expects it.
-            return new IoResult(r.status(), start(engine, session, target, open, listener,
-                    ConnectionManager.decodeOpened(r.data()), items));
+            try {
+                return new IoResult(r.status(), start(engine, session, target, open, listener,
+                        ConnectionManager.decodeOpened(r.data()), items));
+            } catch (EthipException e) {
+                // The device holds the connection, and its outputs, until a timeout: ask it to close.
+                forwardClose(session, open.triad(), open.path());
+                throw e;
+            }
         });
         return sent.thenCompose(result -> result.connection() != null
                 ? CompletableFuture.completedFuture(result.connection())

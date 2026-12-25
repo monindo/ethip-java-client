@@ -456,4 +456,42 @@ class LogixClientTest {
         assertThat(value.elements().get(0)).isEqualTo(
                 new CipValue.Structure(0x0FCE, com.monindo.protocol.ethip.CipData.of(new byte[] {1, 2, 3, 4})));
     }
+
+    @Test
+    @Requirement("REQ-LGX-022")
+    void aPacketWhoseAnswerIsTooLargeIsSplit() throws Exception {
+        var names = IntStream.range(0, 20).mapToObj(i -> new TagName("T" + i)).toList();
+        // The device refuses the whole packet as soon as it asks for more than three tags.
+        device.tamper = m -> {
+            if (m.command() != com.monindo.protocol.ethip.codec.Encapsulation.SEND_RR_DATA) {
+                return m;
+            }
+            var reply = MessageRouter.parseReply(com.monindo.protocol.ethip.codec.Cpf.unconnectedData(
+                    com.monindo.protocol.ethip.codec.Cpf.parseMessage(m.data())));
+            if (reply.service() != 0x0A || reply.data().unsigned(0, 2) <= 3) {
+                return m;
+            }
+            return m.reply(m.session(), 0, com.monindo.protocol.ethip.codec.Cpf.unconnected(0,
+                    MessageRouter.reply(FakeDevice.reply(0x0A, 0x11, new byte[0]))));
+        };
+        tags();
+        assertThat(get(logix.readTags(names))).extracting(r -> r.name().value() + r.value().isPresent())
+                .containsExactlyElementsOf(names.stream().map(n -> n.value() + true).toList());
+    }
+
+    @Test
+    @Requirement("REQ-LGX-022")
+    void aTagThatHasNoRoomInItsPacketIsReadAlone() throws Exception {
+        tags();
+        var answers = device.objects;
+        var seen = new java.util.concurrent.atomic.AtomicInteger();
+        device.objects = (request, path) -> {
+            String tag = path.segments().get(0) instanceof CipPath.Symbol s ? s.name() : "";
+            boolean refused = tag.equals("Never") || tag.equals("T1") && seen.getAndIncrement() == 0;
+            return refused ? FakeDevice.reply(request.service(), 0x11, new byte[0])
+                    : answers.apply(request, path);
+        };
+        var results = get(logix.readTags(List.of(new TagName("T0"), new TagName("T1"), new TagName("Never"))));
+        assertThat(results).extracting(r -> r.status().general()).containsExactly(0, 0, 0x11);
+    }
 }

@@ -361,4 +361,94 @@ class IoClientTest {
         assertThat(failure(client.openConnection(target, ConnectionOptions.defaults().withKey(key))))
                 .hasMessage("CIP general status 0x1");
     }
+
+    @Test
+    @Requirement("SEC-RES-003")
+    void aFailingListenerDoesNotStopTheConnection() throws Exception {
+        LinkedBlockingQueue<String> reported = new LinkedBlockingQueue<>();
+        client.close();
+        // Runs the callbacks on the thread of the client, where an exception does the most harm.
+        client = EthipClient.builder().originator(0xFFFF, 1).ioPorts(0, io.getLocalPort())
+                .callbackExecutor(Runnable::run).diagnostics(e -> {
+                    if (e.type() == DiagnosticEvent.Type.HANDLER_ERROR) {
+                        reported.add(e.detail());
+                    }
+                }).build();
+        client.connect();
+        IoConnection connection = get(client.openIo(target, owner().build(), new IoListener() {
+            @Override
+            public void inputChanged(CipData data, boolean run) {
+                throw new IllegalStateException("application");
+            }
+
+            @Override
+            public void ended(String reason) {
+                events.add("ended");
+                throw new IllegalStateException("application");
+            }
+        }));
+        connection.close();
+        assertThat(events.poll(5, TimeUnit.SECONDS)).isEqualTo("ended");
+        assertThat(reported.poll(5, TimeUnit.SECONDS)).contains("callback failed");
+    }
+
+    @Test
+    void theCallsOfOneConnectionComeInOrderOnManyThreads() throws Exception {
+        client.close();
+        java.util.concurrent.CountDownLatch running = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        try (var workers = java.util.concurrent.Executors.newFixedThreadPool(4)) {
+            client = EthipClient.builder().originator(0xFFFF, 1).ioPorts(0, io.getLocalPort())
+                    .callbackExecutor(workers).build();
+            client.connect();
+            IoConnection connection = get(client.openIo(target, owner().build(), new IoListener() {
+                @Override
+                public void inputChanged(CipData data, boolean run) {
+                    running.countDown();
+                    try {
+                        release.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    events.add("input " + data.hex());
+                }
+
+                @Override
+                public void ended(String reason) {
+                    events.add("ended " + reason);
+                }
+            }));
+            long id = device.opens.getLast().toConnectionId();
+            produce(id, 1, "0000000000000001");
+            assertThat(running.await(5, TimeUnit.SECONDS)).isTrue();
+            produce(id, 2, "0000000000000002");
+            produce(id, 3, "0000000000000003");
+            long end = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+            while (connection.datagramsReceived() < 3 && System.nanoTime() < end) {
+                Thread.sleep(10);
+            }
+            get(connection.closeAsync());
+            // Time for a call that overlaps, which must not come.
+            assertThat(events.poll(200, TimeUnit.MILLISECONDS)).isNull();
+            release.countDown();
+            assertThat(event()).isEqualTo("input 0000000000000001");
+            assertThat(event()).isEqualTo("input 0000000000000003");
+            assertThat(event()).isEqualTo("ended closed");
+            assertThat(events).isEmpty();
+        }
+    }
+
+    @Test
+    void aConnectionThatTheClientCannotUseIsClosed() throws Exception {
+        device.group = InetAddress.getByName("224.0.0.1");
+        assertThat(failure(client.openIo(target, owner().multicast(true).build(), listener)))
+                .isInstanceOf(MalformedMessageException.class);
+        long end = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (device.closes.isEmpty() && System.nanoTime() < end) {
+            Thread.sleep(10);
+        }
+        assertThat(device.closes).hasSize(1);
+        assertThat(ConnectionManager.decodeForwardClose(device.closes.get(0)))
+                .isEqualTo(device.opens.getLast().triad());
+    }
 }

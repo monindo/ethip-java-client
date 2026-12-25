@@ -15,10 +15,13 @@ import com.monindo.protocol.ethip.client.logix.LogixStructure;
 import com.monindo.protocol.ethip.client.logix.TagListener;
 import com.monindo.protocol.ethip.client.logix.TagResult;
 import com.monindo.protocol.ethip.client.logix.TagSubscription;
+import com.monindo.protocol.ethip.codec.Encapsulation;
 import com.monindo.protocol.ethip.codec.MessageRouter;
 import com.monindo.protocol.ethip.codec.Octets;
 import com.monindo.protocol.ethip.kb.Requirement;
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
@@ -38,6 +41,7 @@ class LogixStructureTest {
     private static final int LINE = 0x101;
     private static final int STRING = 0xFCE;
     private static final int MOTOR = 0x102;
+    private static final int WIDE = 0x103;
     private static final int LINE_HANDLE = 0x1111;
     private static final int LINE_SIZE = 44;
 
@@ -50,7 +54,9 @@ class LogixStructureTest {
     private volatile long counter = 10;
     private volatile float level = 1f;
     private volatile int motorTemplate = MOTOR;
+    private volatile int lineType = 0x8000 | LINE;
     private volatile int lineStatus;
+    private volatile boolean overlapping;
     private final List<byte[]> writes = new CopyOnWriteArrayList<>();
 
     @BeforeEach
@@ -96,6 +102,12 @@ class LogixStructureTest {
     }
 
     private List<Member> members(int template) {
+        if (overlapping && template != STRING) {
+            // Each level names the next one 60 times at the same place.
+            int next = template == LINE ? 0x201 : template + 1;
+            return java.util.stream.IntStream.range(0, 60).mapToObj(i -> new Member("M" + i,
+                    template == 0x204 ? 0x00C2 : 0x8000 | next, 0, 0)).toList();
+        }
         return switch (template) {
             case LINE -> List.of(new Member("ZZZZZZZZZZLine0", 0x00C2, 0, 0), new Member("Running", 0x00C1, 0, 0),
                     new Member("Fault", 0x00C1, 3, 0), new Member("Count", 0x00C4, 0, 4),
@@ -104,6 +116,7 @@ class LogixStructureTest {
                     new Member("Motor", 0x8000 | motorTemplate, 0, 32), new Member("Flags", 0x00D3, 0, 40));
             case STRING -> List.of(new Member("LEN", 0x00C4, 0, 0), new Member("DATA", 0x00C2, 8, 4));
             case MOTOR -> List.of(new Member("Speed", 0x00C4, 0, 0), new Member("Trim", 0x00C2, 0, 4));
+            case WIDE -> List.of(new Member("Total", 0x00CB, 0, 0));
             default -> List.of();
         };
     }
@@ -117,7 +130,7 @@ class LogixStructureTest {
         if (cls == 0x6B) {
             Octets.Writer w = new Octets.Writer();
             symbol(w, 1, "Counter", 0x00C4);
-            symbol(w, 2, "Line", 0x8000 | LINE);
+            symbol(w, 2, "Line", lineType);
             symbol(w, 3, "Lines", 0xA000 | LINE);
             return FakeDevice.reply(service, 0, w.toBytes());
         }
@@ -250,6 +263,55 @@ class LogixStructureTest {
         assertThat(changed.integer("Flags")).isEqualTo(s.integer("Flags"));
         assertThatThrownBy(() -> s.as(Wrong.class)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> s.as(Narrow.class)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    record Ratio(double ratio) {
+    }
+
+    record WideTotal(double total) {
+    }
+
+    record NarrowTotal(float total) {
+    }
+
+    private LogixStructure wide(double total) throws Exception {
+        return get(logix.decodeStructures(new TagName("Line"), new CipValue.Structure(WIDE,
+                CipData.of(new Octets.Writer().u64(Double.doubleToRawLongBits(total)).toBytes())))).get(0);
+    }
+
+    @Test
+    void aFiniteNumberNeverBecomesInfiniteInAMember() throws Exception {
+        LogixStructure s = get(logix.readStructure(new TagName("Line")));
+        CipValue.Structure before = s.value();
+        for (Number large : List.of(1e39, -1e39, new BigDecimal("1e39"), new BigDecimal("1e400"),
+                new BigDecimal("-1e400"), BigInteger.TEN.pow(400))) {
+            assertThatThrownBy(() -> s.with("Ratio", large)).isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("does not fit REAL");
+        }
+        assertThatThrownBy(() -> s.with(new Ratio(1e39))).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("does not fit REAL");
+        assertThat(s.value()).isEqualTo(before);
+        for (Double accepted : new Double[] {(double) Float.MAX_VALUE, Double.POSITIVE_INFINITY,
+                Double.NEGATIVE_INFINITY, Double.NaN}) {
+            assertThat(s.with("Ratio", accepted).real("Ratio")).isEqualTo(accepted);
+            assertThat(s.with(new Ratio(accepted)).real("Ratio")).isEqualTo(accepted);
+        }
+    }
+
+    @Test
+    void anLrealMemberKeepsItsRange() throws Exception {
+        lineType = 0x8000 | WIDE;
+        LogixStructure s = wide(1e300);
+        assertThat(s.as(WideTotal.class)).isEqualTo(new WideTotal(1e300));
+        assertThatThrownBy(() -> s.as(NarrowTotal.class)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("does not fit float");
+        assertThat(s.with("Total", 1e39).real("Total")).isEqualTo(1e39);
+        assertThatThrownBy(() -> s.with("Total", new BigDecimal("1e400")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("Total does not fit LREAL");
+        assertThat(wide(0.1).as(NarrowTotal.class)).isEqualTo(new NarrowTotal(0.1f));
+        assertThat(wide(Double.NEGATIVE_INFINITY).as(NarrowTotal.class))
+                .isEqualTo(new NarrowTotal(Float.NEGATIVE_INFINITY));
+        assertThat(wide(Double.NaN).as(NarrowTotal.class)).isEqualTo(new NarrowTotal(Float.NaN));
     }
 
     @Test
@@ -389,6 +451,11 @@ class LogixStructureTest {
         client.close();
         assertThat(second.isActive()).isFalse();
         assertThat(connected.isActive()).isFalse();
+        // The device records on its own thread: the end of the session is the last message that the client sends.
+        long end = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (device.received.getLast().command() != Encapsulation.UNREGISTER_SESSION && System.nanoTime() < end) {
+            Thread.sleep(5);
+        }
         int received = device.received.size();
         Thread.sleep(100);
         assertThat(device.received).hasSize(received);
@@ -410,5 +477,24 @@ class LogixStructureTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> logix.subscribe(tags, period, Double.NaN, listener))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    @Requirement({"SEC-RES-001", "SEC-INPUT-001"})
+    void overlappingMembersDoNotGrowWithoutBound() throws Exception {
+        overlapping = true;
+        LogixStructure structure = get(logix.readStructure(new TagName("Line")));
+        assertThatThrownBy(structure::toMap).isInstanceOf(MalformedMessageException.class);
+        assertThat(structure.memberNames()).hasSize(60);
+    }
+
+    @Test
+    @Requirement("REQ-LGX-016")
+    void aTagThatBecameAStructureIsReadAfterTheProgramChanged() throws Exception {
+        lineType = 0x00C4;
+        // Keeps the tag list, where Line is still a DINT.
+        assertThat(get(logix.readStructure(new TagName("Lines"))).integer("Count")).isEqualTo(42);
+        lineType = 0x8000 | LINE;
+        assertThat(get(logix.readStructure(new TagName("Line"))).integer("Count")).isEqualTo(42);
     }
 }

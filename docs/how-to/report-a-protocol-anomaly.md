@@ -1,8 +1,8 @@
-# How to report a protocol anomaly
+# Report a protocol anomaly
 
 How-to guide. A protocol anomaly is a message from a device that the client cannot decode, or a reply that belongs to
 no request. Either the device or the client is at fault. Use this guide to log these anomalies and to send one to the
-maintainers, so that they can find the cause and correct the client when it is at fault.
+maintainers. They find the cause, and they correct the client when it is at fault.
 
 ## Turn on the reports
 

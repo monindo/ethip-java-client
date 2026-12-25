@@ -373,4 +373,40 @@ class EthipClientTest {
             assertThat(waiting.toCompletableFuture()).isNotDone();
         }
     }
+
+    @Test
+    @Requirement("SEC-RES-002")
+    void aConnectionThatIsNeverSetUpIsReplacedUnderLoad() throws Exception {
+        client.close();
+        client = client(limits(Duration.ofMillis(200)), 0);
+        // The device accepts and stays silent on its first connection only.
+        var silent = new java.util.concurrent.atomic.AtomicBoolean(true);
+        device.tamper = m -> m.command() == Encapsulation.REGISTER_SESSION && silent.getAndSet(false) ? null : m;
+        long end = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        List<CompletionStage<CipData>> calls = new java.util.ArrayList<>();
+        // A new request before the last one expires: the queue is never empty.
+        while (calls.stream().noneMatch(c -> c.toCompletableFuture().isDone()
+                && !c.toCompletableFuture().isCompletedExceptionally())) {
+            assertThat(System.nanoTime()).as("the client recovers").isLessThan(end);
+            calls.add(vendor());
+            Thread.sleep(50);
+        }
+    }
+
+    @Test
+    @Requirement("SEC-LIFE-001")
+    void closeDoesNotWaitForACallbackThatAsksTheClient() throws Exception {
+        // The callbacks run on the I/O thread: close waits for that thread, so they must not wait for close.
+        EthipClient direct = EthipClient.builder().limits(limits(Duration.ofSeconds(20))).retries(2)
+                .callbackExecutor(Runnable::run).build();
+        direct.connect();
+        device.tamper = m -> m.command() == Encapsulation.SEND_RR_DATA ? null : m;
+        CompletionStage<Long> closed = direct.getAttribute(target, IDENTITY, ONE, VENDOR)
+                .handle((value, error) -> direct.statistics().count(DiagnosticEvent.Type.REQUEST));
+        Thread.sleep(200);
+        long start = System.nanoTime();
+        direct.close();
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(2));
+        assertThat(get(closed)).isOne();
+    }
 }

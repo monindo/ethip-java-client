@@ -12,6 +12,7 @@ import com.monindo.protocol.ethip.codec.Encapsulation;
 import com.monindo.protocol.ethip.codec.Octets;
 import com.monindo.protocol.ethip.diagnostics.DiagnosticEvent;
 import com.monindo.protocol.ethip.support.MessageRedaction;
+import com.monindo.protocol.ethip.transport.EventLoop;
 import com.monindo.protocol.ethip.transport.FramedTcp;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -31,6 +32,9 @@ public final class Session {
 
     private static final long REGISTER_CONTEXT = 0;
     private static final String QUEUE_FULL = "request queue full; see ClientLimits queuedRequestsPerConnection";
+    /** Request timeouts that a new connection has to become ready, also while requests keep coming. */
+    private static final int SET_UP_TIMEOUTS = 3;
+    private static final String SET_UP_TIMED_OUT = "set-up timed out";
     private static final FramedTcp.Bounds BOUNDS =
             new FramedTcp.Bounds(Encapsulation.MAX_DATA_OCTETS, 1 << 18, Duration.ofSeconds(10));
 
@@ -40,6 +44,7 @@ public final class Session {
     private final ArrayDeque<Pending<?>> queue = new ArrayDeque<>();
     private final List<Pending<?>> flying = new ArrayList<>();
     private FramedTcp tcp;
+    private EventLoop.Timer setUp;
     private long handle;
     private boolean ready;
     private long contexts;
@@ -139,7 +144,7 @@ public final class Session {
             core.fail(p.future, failure);
             // A connection that is still not ready is abandoned, so that the next request starts again.
             if (!ready && queue.isEmpty()) {
-                drop("set-up timed out");
+                drop(SET_UP_TIMED_OUT);
             }
         } else if (flying.remove(p)) {
             core.fail(p.future, failure);
@@ -198,6 +203,8 @@ public final class Session {
                     }
                 }
             });
+            setUp = core.loop().schedule(core.requestTimeout().multipliedBy(SET_UP_TIMEOUTS),
+                    () -> drop(SET_UP_TIMED_OUT));
         } catch (IOException | RuntimeException e) {
             core.diagnostics().emit(DiagnosticEvent.Type.NETWORK_ERROR, peer, "connect failed: " + e.getMessage());
             failAll(new ConnectionClosedException("connect failed: " + e.getMessage()));
@@ -292,6 +299,7 @@ public final class Session {
         }
         handle = m.session();
         ready = true;
+        setUp.cancel();
         core.diagnostics().emit(DiagnosticEvent.Type.SESSION_OPENED, peer, "");
         pump();
     }
@@ -311,6 +319,9 @@ public final class Session {
 
     private void reset() {
         generation++;
+        if (setUp != null) {
+            setUp.cancel();
+        }
         tcp = null;
         ready = false;
         handle = 0;

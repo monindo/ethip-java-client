@@ -30,6 +30,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Function;
 
@@ -85,6 +86,8 @@ public final class LogixClient {
     private final Map<String, Map<String, Integer>> symbols = names();
 
     private static final int MAX_NESTING = 16;
+    /** General status: the answer does not fit in the reply. */
+    private static final int REPLY_TOO_LARGE = 0x11;
     private static final int MAX_SCOPES = 256;
     private static final Duration SHORTEST_PERIOD = Duration.ofMillis(10);
     private static final Duration LONGEST_PERIOD = Duration.ofDays(1);
@@ -224,11 +227,12 @@ public final class LogixClient {
     /**
      * Reads several single values in as few Multiple Service Packets as they need: at most 20 tags in one packet, as
      * many as fit in {@link MessageChannel#maxRequestOctets()}. The packets go one after the other. A value too large
-     * for its packet is read again alone.
+     * for its packet is read again alone. When the device says that the answer to a whole packet is too large, the
+     * client sends the tags again in smaller packets.
      *
      * @param tags tag names
      * @return one result for each tag, in order; a tag that fails has its own status and does not fail the others.
-     *         The stage fails when a whole packet fails.
+     *         The stage fails when a whole packet fails for another reason than the size of its answer.
      */
     public CompletionStage<List<TagResult>> readTags(List<TagName> tags) {
         List<TagName> names = List.copyOf(tags);
@@ -264,18 +268,54 @@ public final class LogixClient {
         List<ServiceRequest> requests = group.stream()
                 .map(n -> new ServiceRequest(new ServiceCode(TagCodec.READ), new CipPath(n.segments()), one))
                 .toList();
-        return channel.sendAll(requests).thenCompose(replies -> {
-            CompletionStage<List<TagResult>> results = CompletableFuture.completedFuture(new ArrayList<>());
-            for (int i = 0; i < group.size(); i++) {
-                TagName name = group.get(i);
-                ServiceReply reply = replies.get(i);
-                results = results.thenCompose(done -> result(name, reply).thenApply(r -> {
-                    done.add(r);
-                    return done;
-                }));
+        return channel.sendAll(requests).handle((replies, error) -> {
+            if (error == null) {
+                return results(group, replies);
             }
-            return results;
-        });
+            Throwable cause = error instanceof CompletionException && error.getCause() != null
+                    ? error.getCause() : error;
+            if (!(cause instanceof CipException e) || e.status().general() != REPLY_TOO_LARGE) {
+                return CompletableFuture.<List<TagResult>>failedFuture(cause);
+            }
+            if (group.size() == 1) {
+                return readAlone(group.get(0)).thenApply(List::of);
+            }
+            int half = group.size() / 2;
+            return readGroup(group.subList(0, half)).thenCompose(first ->
+                    readGroup(group.subList(half, group.size())).thenApply(second -> {
+                        List<TagResult> all = new ArrayList<>(first);
+                        all.addAll(second);
+                        return all;
+                    }));
+        }).thenCompose(Function.identity());
+    }
+
+    private CompletionStage<List<TagResult>> results(List<TagName> group, List<ServiceReply> replies) {
+        CompletionStage<List<TagResult>> results = CompletableFuture.completedFuture(new ArrayList<>());
+        for (int i = 0; i < group.size(); i++) {
+            TagName name = group.get(i);
+            ServiceReply reply = replies.get(i);
+            results = results.thenCompose(done -> result(name, reply).thenApply(r -> {
+                done.add(r);
+                return done;
+            }));
+        }
+        return results;
+    }
+
+    /** Reads one tag with fragments. A refusal of the device is the status of the tag. */
+    private CompletionStage<TagResult> readAlone(TagName name) {
+        return readTag(name, 1).handle((value, error) -> {
+            if (error == null) {
+                return CompletableFuture.completedFuture(
+                        new TagResult(name, CipStatus.SUCCESS, Optional.of(value)));
+            }
+            Throwable cause = error instanceof CompletionException && error.getCause() != null
+                    ? error.getCause() : error;
+            return cause instanceof CipException e
+                    ? CompletableFuture.completedFuture(new TagResult(name, e.status(), Optional.empty()))
+                    : CompletableFuture.<TagResult>failedFuture(cause);
+        }).thenCompose(Function.identity());
     }
 
     private CompletionStage<TagResult> result(TagName name, ServiceReply reply) {
@@ -286,8 +326,9 @@ public final class LogixClient {
             });
             return CompletableFuture.completedFuture(new TagResult(name, reply.status(), Optional.of(value)));
         }
-        if (reply.status().general() == CipStatus.PARTIAL_TRANSFER) {
-            return readTag(name, 1).thenApply(v -> new TagResult(name, CipStatus.SUCCESS, Optional.of(v)));
+        if (reply.status().general() == CipStatus.PARTIAL_TRANSFER
+                || reply.status().general() == REPLY_TOO_LARGE) {
+            return readAlone(name);
         }
         return CompletableFuture.completedFuture(new TagResult(name, reply.status(), Optional.empty()));
     }
@@ -335,6 +376,7 @@ public final class LogixClient {
     /**
      * Gives the members of a structure value that was read before, for example by a subscription or by
      * {@link #readTags(List)}. It reads the tag list and the templates when the client does not have them.
+     * When the lists that the client kept do not fit the value, because the program changed, it reads them again once.
      *
      * @param tag   the tag that the value comes from
      * @param value the value of that tag
@@ -343,14 +385,35 @@ public final class LogixClient {
     public CompletionStage<List<LogixStructure>> decodeStructures(TagName tag, CipValue.Structure value) {
         Objects.requireNonNull(tag, "tag");
         Objects.requireNonNull(value, "value");
-        return layoutOf(tag).thenCompose(layout -> {
-            if (layout.template().handle() == value.handle()) {
+        boolean kept = keepsList(tag);
+        return layoutOf(tag).<CompletionStage<StructureLayout>>handle((layout, error) -> {
+            if (error == null && layout.template().handle() == value.handle()) {
                 return CompletableFuture.completedFuture(layout);
+            }
+            if (error != null && !(kept && isOutdated(error))) {
+                return CompletableFuture.failedFuture(error);
             }
             // The program changed since the client read its lists.
             forget();
             return layoutOf(tag);
-        }).thenApply(layout -> split(layout, value));
+        }).thenCompose(Function.identity()).thenApply(layout -> split(layout, value));
+    }
+
+    /** Whether the client already has the tag list that holds a tag. */
+    private boolean keepsList(TagName tag) {
+        String scope = scopeOf(symbolNames(tag));
+        synchronized (templates) {
+            return symbols.containsKey(scope);
+        }
+    }
+
+    /**
+     * Whether a failure can come from a kept list that is older than the program: the tag was not a structure, the
+     * member did not exist, or the template is no longer in the controller.
+     */
+    private static boolean isOutdated(Throwable error) {
+        Throwable cause = error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
+        return cause instanceof IllegalArgumentException || cause instanceof CipException;
     }
 
     /**
@@ -387,16 +450,25 @@ public final class LogixClient {
         }
     }
 
-    /** Finds the template of a tag name: the tag in the tag list, then its members in the templates. */
-    private CompletionStage<StructureLayout> layoutOf(TagName tag) {
-        List<String> names = tag.segments().stream()
+    private static List<String> symbolNames(TagName tag) {
+        return tag.segments().stream()
                 .filter(CipPath.Symbol.class::isInstance)
                 .map(s -> ((CipPath.Symbol) s).name())
                 .toList();
+    }
+
+    /** The program of a tag, or an empty text for the controller scope. */
+    private static String scopeOf(List<String> names) {
         boolean scoped = names.size() > 1
                 && names.get(0).regionMatches(true, 0, ProgramTag.PREFIX, 0, ProgramTag.PREFIX.length());
-        String scope = scoped ? names.get(0).substring(ProgramTag.PREFIX.length()) : "";
-        int first = scoped ? 1 : 0;
+        return scoped ? names.get(0).substring(ProgramTag.PREFIX.length()) : "";
+    }
+
+    /** Finds the template of a tag name: the tag in the tag list, then its members in the templates. */
+    private CompletionStage<StructureLayout> layoutOf(TagName tag) {
+        List<String> names = symbolNames(tag);
+        String scope = scopeOf(names);
+        int first = scope.isEmpty() ? 0 : 1;
         return symbolType(scope, names.get(first)).thenCompose(type -> {
             if ((type & 0x8000) == 0) {
                 throw new IllegalArgumentException(tag + " is not a structure");

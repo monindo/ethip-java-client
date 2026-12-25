@@ -1,5 +1,6 @@
 package com.monindo.protocol.ethip.client.internal;
 
+import com.monindo.protocol.ethip.diagnostics.DiagnosticEvent;
 import com.monindo.protocol.ethip.support.AnomalyReports;
 import com.monindo.protocol.ethip.support.Diagnostics;
 import com.monindo.protocol.ethip.support.MessageRedaction;
@@ -49,11 +50,22 @@ public record Core(EventLoop loop, Diagnostics diagnostics, Executor callbacks, 
         complete(() -> future.completeExceptionally(failure));
     }
 
+    /** Runs code of the application on the callback executor. Its exceptions are reported and go no further. */
     void complete(Runnable completion) {
+        Runnable guarded = () -> guard(completion);
         try {
-            callbacks.execute(completion);
+            callbacks.execute(guarded);
         } catch (RejectedExecutionException e) {
-            completion.run();
+            guarded.run();
+        }
+    }
+
+    /** Runs code of the application here. Its exceptions are reported and go no further. */
+    void guard(Runnable call) {
+        try {
+            call.run();
+        } catch (RuntimeException e) {
+            diagnostics.emit(DiagnosticEvent.Type.HANDLER_ERROR, "", "callback failed: " + e);
         }
     }
 }

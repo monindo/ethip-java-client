@@ -7,6 +7,8 @@ import com.monindo.protocol.ethip.MalformedMessageException;
 import com.monindo.protocol.ethip.TagName;
 import com.monindo.protocol.ethip.TagValue;
 import com.monindo.protocol.ethip.codec.TagCodec;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -56,6 +58,10 @@ import java.util.Optional;
  * The names and texts come from the controller: treat them as untrusted text.
  */
 public final class LogixStructure {
+
+    /** Each octet counts once for each of the 16 nesting levels at most, and 8 times more when it holds 8 BOOLs. */
+    private static final long WORK_PER_OCTET = 32;
+    private static final long WORK_MINIMUM = 1_024;
 
     private final StructureLayout layout;
     private final byte[] octets;
@@ -217,6 +223,9 @@ public final class LogixStructure {
     /**
      * Fills a record with members of this structure.
      *
+     * <p>A value must fit its component. For example, an LREAL member that holds 1e300 does not fit a {@code float}:
+     * use a {@code double}.
+     *
      * @param <R>  the record type
      * @param type a record class whose components have member names; in a named module, open its package to
      *             {@code com.monindo.protocol.ethip.client} when the record is not public and exported
@@ -256,30 +265,62 @@ public final class LogixStructure {
      * and a string is a {@link String}.
      *
      * @return member names to values, in definition order; unmodifiable
-     * @throws MalformedMessageException if the template does not fit the structure, or a member has a type that this
-     *                                   library does not know
+     * @throws MalformedMessageException if the template does not fit the structure, a member has a type that this
+     *                                   library does not know, or the members overlap so much that their values are
+     *                                   many times larger than the structure
      */
     public Map<String, Object> toMap() {
+        return toMap(new Budget(WORK_PER_OCTET * octets.length + WORK_MINIMUM));
+    }
+
+    private Map<String, Object> toMap(Budget budget) {
         Map<String, Object> out = new LinkedHashMap<>();
         for (TemplateMember m : layout.visible()) {
-            out.put(m.name(), plain(decode(m, m.offset(), -1)));
+            // Before the value exists: the template decides its size.
+            budget.take((StructureLayout.isArray(m) ? m.info() : 1)
+                    * (long) (StructureLayout.isStructure(m) ? size(inner(m)) : type(m).size()));
+            out.put(m.name(), plain(decode(m, m.offset(), -1), budget));
         }
         return Collections.unmodifiableMap(out);
     }
 
-    private static Object plain(Object value) {
+    private static Object plain(Object value, Budget budget) {
         if (value instanceof LogixStructure s) {
-            return s.toMap();
+            return s.toMap(budget);
         }
         if (value instanceof List<?> list) {
-            return list.stream().map(LogixStructure::plain).toList();
+            return list.stream().map(v -> plain(v, budget)).toList();
         }
         return value;
     }
 
     /**
+     * Bounds the octets that one {@link #toMap()} decodes. A template of a hostile device can put many members at one
+     * place, again at each nesting level, so that a few octets give any number of values.
+     */
+    private static final class Budget {
+
+        private long left;
+
+        private Budget(long octets) {
+            this.left = octets;
+        }
+
+        private void take(long octets) {
+            // At least 1, so that members without a size count too.
+            left -= Math.max(1, octets);
+            if (left < 0) {
+                throw new MalformedMessageException("the members overlap too much");
+            }
+        }
+    }
+
+    /**
      * Returns a copy with one member changed. It sends nothing: write the copy with
      * {@link LogixClient#writeStructure(TagName, LogixStructure)}.
+     *
+     * <p>A finite number that is too large for a REAL or LREAL member does not fit: 1e39 is refused for a REAL. NaN and
+     * the two infinities are accepted.
      *
      * @param path  member path
      * @param value a {@link Boolean} for a BOOL; a {@link Long}, {@link Integer}, {@link Short} or {@link Byte} for
@@ -496,7 +537,12 @@ public final class LogixStructure {
             if (!(value instanceof Number n)) {
                 throw new IllegalArgumentException(m.name() + " needs a number");
             }
-            atomic = new CipValue.Floating(type, n.doubleValue());
+            double number = n.doubleValue();
+            // These two are always finite, but can be too large for a double.
+            if (Double.isInfinite(number) && (n instanceof BigDecimal || n instanceof BigInteger)) {
+                throw new IllegalArgumentException(m.name() + " does not fit " + type);
+            }
+            atomic = new CipValue.Floating(type, number);
         } else if (value instanceof Long || value instanceof Integer || value instanceof Short
                 || value instanceof Byte) {
             atomic = new CipValue.Integral(type, ((Number) value).longValue());

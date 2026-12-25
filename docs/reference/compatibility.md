@@ -1,6 +1,6 @@
 # Compatibility
 
-Reference. The third-party servers that ethip-java-client 0.1.0 was tested against, on 2026-12-14.
+Reference. The third-party servers that ethip-java-client 0.2.0 was tested against, on 2026-12-25.
 
 ## Test conditions
 
@@ -9,24 +9,23 @@ Reference. The third-party servers that ethip-java-client 0.1.0 was tested again
 - A library that is not a complete program runs through a small test program that uses its public API.
 - A test is one complete exchange, for example a discovery, a read, or an open and a close. A test is not counted when
   the server does not offer the function.
-- The test used the development code of version 0.1.0.
-  The lists of program tags came after this test. They are not in these results.
+- The test used the development code of version 0.2.0.
 
-Result of the run: 176 tests. 159 pass. 17 meet a known deviation of the server, which the notes describe.
+Result of the run: 185 tests. 168 pass. 17 meet a known deviation of the server, which the notes describe.
 
 ## Results
 
 | Server | Tests passed | Discovery | Attributes | Class 3 | Logix tags | Class 1 I/O | PCCC |
 |---|---|---|---|---|---|---|---|
-| OpENer 2.3 (1) | 16 of 17 | Yes | Yes | Yes | – | Partial | – |
+| OpENer 2.3 (1) | 17 of 18 | Yes | Yes | Yes | – | Partial | – |
 | cpppo 5.2.5 (2) | 14 of 19 | Yes | Partial | Partial | Partial | – | – |
-| libplctag ab_server 2.7.2 (3) | 12 of 14 | – | Partial | – | Partial | – | Yes |
-| go-ethernetip (otfabric) 0.19.0 (4) | 41 of 42 | Yes | Yes | Yes | Yes | Partial | – |
-| gologix 0.44.0-beta (5) | 13 of 17 | Yes | Yes | Partial | Partial | Yes | – |
-| enip (cB-Sigma) 0.2.1 | 37 of 37 | Yes | Yes | Yes | Yes | Yes | – |
+| libplctag ab_server 2.7.2 (3) | 13 of 15 | – | Partial | – | Partial | – | Yes |
+| go-ethernetip (otfabric) 0.19.0 (4) | 42 of 43 | Yes | Yes | Yes | Yes | Partial | – |
+| gologix 0.44.0-beta (5) | 14 of 18 | Yes | Yes | Partial | Partial | Yes | – |
+| enip (cB-Sigma) 0.2.1 | 40 of 40 | Yes | Yes | Yes | Yes | Yes | – |
 | EthernetIpCpp (f8636f1) | 9 of 9 | Yes | Yes | – | Yes | – | – |
-| eipex (dd094e0) | 8 of 8 | Yes | Yes | – | – | Yes | – |
-| enip-sim by steitec (447eafe) | 7 of 7 | Yes | Yes | – | – | Yes | – |
+| eipex (dd094e0) | 9 of 9 | Yes | Yes | – | – | Yes | – |
+| enip-sim by steitec (447eafe) | 8 of 8 | Yes | Yes | – | – | Yes | – |
 | cipdip (12c7397) (6) | 2 of 6 | – | Partial | – | – | – | – |
 
 1. The server deviates. Class 1 I/O: it stops its multicast data when a listen-only connection opens. A second, separate client sees the same.
