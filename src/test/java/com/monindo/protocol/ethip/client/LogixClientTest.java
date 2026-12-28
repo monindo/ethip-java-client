@@ -135,6 +135,23 @@ class LogixClientTest {
     }
 
     @Test
+    @Requirement("REQ-LGX-021")
+    void aBoolReadsWithItsBitNumberInTheTypeField() throws Exception {
+        // Bit 3 of its octet: the type field is 0x03C1. A set bit reads 0xFF or 1.
+        byte[] octet = {(byte) 0xFF};
+        device.objects = (request, path) -> FakeDevice.reply(request.service(), 0,
+                new Octets.Writer().u16(0x03C1).bytes(octet).toBytes());
+        TagName running = new TagName("Pump.Running");
+        TagValue set = TagValue.of(new CipValue.Bool(true));
+        assertThat(get(logix.readTag(running, 1))).isEqualTo(set);
+        octet[0] = 1;
+        assertThat(get(logix.readTag(running, 1))).isEqualTo(set);
+        assertThat(get(logix.readTags(List.of(running))).get(0).value()).contains(set);
+        octet[0] = 0;
+        assertThat(get(logix.readTag(running, 1))).isEqualTo(TagValue.of(new CipValue.Bool(false)));
+    }
+
+    @Test
     @Requirement("REQ-LGX-009")
     void largeWritesGoInFragments() throws Exception {
         tags();

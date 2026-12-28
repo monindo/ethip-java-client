@@ -1,6 +1,6 @@
 # Compatibility
 
-Reference. The third-party servers that ethip-java-client 0.2.0 was tested against, on 2026-12-25.
+Reference. The third-party servers that ethip-java-client 0.2.1 was tested against, on 2026-12-28.
 
 ## Test conditions
 
@@ -9,9 +9,9 @@ Reference. The third-party servers that ethip-java-client 0.2.0 was tested again
 - A library that is not a complete program runs through a small test program that uses its public API.
 - A test is one complete exchange, for example a discovery, a read, or an open and a close. A test is not counted when
   the server does not offer the function.
-- The test used the development code of version 0.2.0.
+- The test used the development code of version 0.2.1.
 
-Result of the run: 185 tests. 168 pass. 17 meet a known deviation of the server, which the notes describe.
+Result of the run: 185 tests. 167 pass. 18 meet a known deviation of the server, which the notes describe.
 
 ## Results
 
@@ -26,7 +26,7 @@ Result of the run: 185 tests. 168 pass. 17 meet a known deviation of the server,
 | EthernetIpCpp (f8636f1) | 9 of 9 | Yes | Yes | – | Yes | – | – |
 | eipex (dd094e0) | 9 of 9 | Yes | Yes | – | – | Yes | – |
 | enip-sim by steitec (447eafe) | 8 of 8 | Yes | Yes | – | – | Yes | – |
-| cipdip (12c7397) (6) | 2 of 6 | – | Partial | – | – | – | – |
+| cipdip (12c7397) (6) | 1 of 6 | – | Partial | – | – | – | – |
 
 1. The server deviates. Class 1 I/O: it stops its multicast data when a listen-only connection opens. A second, separate client sees the same.
 2. The server deviates. Attributes: its Get_Attribute_List reply has no attribute count. Class 3: a large connection fails, because its replies carry the other connection id. The client refuses them, and no setting changes this. Logix tags: the tag list fails, a write of the wrong type is accepted, and a missing tag gives no CIP error. A second, separate client sees the same tag results.

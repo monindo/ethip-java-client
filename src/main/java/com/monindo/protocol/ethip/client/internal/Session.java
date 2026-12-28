@@ -292,9 +292,16 @@ public final class Session {
             core.diagnostics().emit(DiagnosticEvent.Type.SECURITY_UNMATCHED, peer, "not a session reply");
             return;
         }
-        if (m.status() != 0 || m.session() == 0) {
+        if (m.status() != 0) {
             failAll(new EncapsulationException(m.status()));
             drop("session refused");
+            return;
+        }
+        if (m.session() == 0) {
+            // A device that accepts the session gives a handle: 0 is none.
+            core.diagnostics().emit(DiagnosticEvent.Type.SECURITY_MALFORMED, peer, "session reply without a handle");
+            failAll(new MalformedMessageException("session reply without a session handle"));
+            drop("session reply without a handle");
             return;
         }
         handle = m.session();

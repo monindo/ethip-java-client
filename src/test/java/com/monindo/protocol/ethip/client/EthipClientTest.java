@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.monindo.protocol.ethip.AttributeId;
 import com.monindo.protocol.ethip.CipData;
 import com.monindo.protocol.ethip.CipException;
+import com.monindo.protocol.ethip.CipPath;
 import com.monindo.protocol.ethip.CipStatus;
 import com.monindo.protocol.ethip.ClassId;
 import com.monindo.protocol.ethip.ConnectionClosedException;
@@ -16,6 +17,9 @@ import com.monindo.protocol.ethip.InstanceId;
 import com.monindo.protocol.ethip.MalformedMessageException;
 import com.monindo.protocol.ethip.OverloadException;
 import com.monindo.protocol.ethip.Route;
+import com.monindo.protocol.ethip.ServiceCode;
+import com.monindo.protocol.ethip.TagName;
+import com.monindo.protocol.ethip.codec.ConnectionManager;
 import com.monindo.protocol.ethip.codec.Encapsulation;
 import com.monindo.protocol.ethip.diagnostics.DiagnosticEvent;
 import com.monindo.protocol.ethip.kb.Requirement;
@@ -204,6 +208,40 @@ class EthipClientTest {
     }
 
     @Test
+    @Requirement({"REQ-SESS-001", "REQ-ROB-006"})
+    void aSessionReplyWithoutAHandleIsMalformed() throws Exception {
+        // Status 0 says that the session is open, but the handle is 0.
+        device.tamper = m -> m.command() == Encapsulation.REGISTER_SESSION
+                ? m.reply(0, Encapsulation.SUCCESS, m.data()) : m;
+        assertThat(failure(vendor())).isInstanceOf(MalformedMessageException.class)
+                .hasMessage("session reply without a session handle");
+    }
+
+    @Test
+    @Requirement("SEC-DANGER-002")
+    void aTagServiceCodeIsSentAgainOnlyWhereItReads() throws Exception {
+        client.close();
+        client = client(limits(Duration.ofMillis(200)), 2);
+        device.tamper = m -> m.command() == Encapsulation.SEND_RR_DATA ? null : m;
+        CipData one = CipData.of(new byte[] {1, 0});
+        // Read Tag of a tag, of the Symbol object and of the Template object: two more attempts.
+        for (CipPath path : List.of(new CipPath(new TagName("Counter").segments()),
+                CipPath.of(new ClassId(0x6B), new InstanceId(7)), CipPath.of(new ClassId(0x6C), new InstanceId(7)))) {
+            device.received.clear();
+            assertThat(failure(client.send(target, new ServiceRequest(new ServiceCode(0x4C), path, one))))
+                    .isInstanceOf(EthipTimeoutException.class);
+            assertThat(device.received.stream().filter(m -> m.command() == Encapsulation.SEND_RR_DATA)).hasSize(3);
+        }
+        // On another object the same codes are other services, which can change the device: one attempt.
+        for (int service : new int[] {0x4C, 0x52, 0x55}) {
+            device.received.clear();
+            assertThat(failure(client.send(target, new ServiceRequest(new ServiceCode(service),
+                    CipPath.of(new ClassId(0x37), ONE), one)))).isInstanceOf(EthipTimeoutException.class);
+            assertThat(device.received.stream().filter(m -> m.command() == Encapsulation.SEND_RR_DATA)).hasSize(1);
+        }
+    }
+
+    @Test
     @Requirement("SEC-RES-001")
     void theQueueIsBounded() throws Exception {
         client.close();
@@ -314,6 +352,22 @@ class EthipClientTest {
         assertThat(failure(client.openConnection(target, fixed))).isInstanceOf(CipException.class);
         assertThatThrownBy(() -> ConnectionOptions.defaults().withSize(5_000))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    @Requirement("REQ-CM-005")
+    void anAcceptedConnectionThatTheClientCannotUseIsClosed() throws Exception {
+        // The device accepts the connection, but its reply gives another T->O connection id.
+        device.producedId = 0x1234;
+        assertThat(failure(client.openConnection(target, ConnectionOptions.defaults())))
+                .isInstanceOf(MalformedMessageException.class);
+        long end = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (device.closes.isEmpty() && System.nanoTime() < end) {
+            Thread.sleep(10);
+        }
+        assertThat(device.closes).hasSize(1);
+        assertThat(ConnectionManager.decodeForwardClose(device.closes.get(0)))
+                .isEqualTo(device.opens.get(0).triad());
     }
 
     @Test

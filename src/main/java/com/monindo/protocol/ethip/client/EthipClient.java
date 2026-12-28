@@ -28,6 +28,7 @@ import com.monindo.protocol.ethip.codec.Encapsulation;
 import com.monindo.protocol.ethip.codec.IdentityItem;
 import com.monindo.protocol.ethip.codec.MessageRouter;
 import com.monindo.protocol.ethip.codec.Octets;
+import com.monindo.protocol.ethip.codec.TagCodec;
 import com.monindo.protocol.ethip.diagnostics.DiagnosticEvent;
 import com.monindo.protocol.ethip.diagnostics.DiagnosticListener;
 import com.monindo.protocol.ethip.diagnostics.Statistics;
@@ -134,7 +135,11 @@ public final class EthipClient implements AutoCloseable {
     private static final int FALLBACK_SIZE = 504;
     private static final int RR_TIMEOUT_SECONDS = 10;
     private static final int IO_PORT = 2222;
-    private static final Set<Integer> IDEMPOTENT = Set.of(0x01, 0x03, 0x0E, 0x4C, 0x52, 0x55);
+    /** Get_Attributes_All, Get_Attribute_List and Get_Attribute_Single: they read on every object. */
+    private static final Set<Integer> COMMON_READS = Set.of(0x01, 0x03, 0x0E);
+    /** Read Tag, Read Tag Fragmented and Get_Instance_Attribute_List: each object gives its own meaning to them. */
+    private static final Set<Integer> TAG_READS =
+            Set.of(TagCodec.READ, TagCodec.READ_FRAGMENTED, TagCodec.INSTANCE_LIST);
     private static final int SERVICE_NOT_SUPPORTED = 0x08;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final int MAX_IDENTITIES = 256;
@@ -235,10 +240,14 @@ public final class EthipClient implements AutoCloseable {
         /**
          * Sets how often the client sends a read again after a timeout or a lost connection.
          *
-         * <p>It applies to the unconnected requests of the services that only read: Get_Attributes_All,
-         * Get_Attribute_List, Get_Attribute_Single, Read Tag, Read Tag Fragmented and Get_Instance_Attribute_List.
-         * The client never sends again another service, a PCCC command, or a request over a {@link CipConnection}.
-         * A write is never sent again.
+         * <p>It applies to the unconnected requests of the services that only read. These are Get_Attributes_All,
+         * Get_Attribute_List and Get_Attribute_Single of any object. These are also Read Tag, Read Tag Fragmented and
+         * Get_Instance_Attribute_List, when the request path starts with a tag name or with the Symbol or Template
+         * class. Another object can use the codes of these three tag services to change the device, so the client
+         * does not send them again there.
+         *
+         * <p>The client never sends again another service, a PCCC command, or a request over a
+         * {@link CipConnection}. A write is never sent again.
          *
          * @param count 0 to 5, default 0
          * @return this builder
@@ -467,8 +476,26 @@ public final class EthipClient implements AutoCloseable {
         CipData message = MessageRouter.request(request.service().value(), request.path(), request.data());
         CipData routed = target.route().isEmpty() ? message
                 : ConnectionManager.unconnectedSend(message, target.route());
-        int attempts = IDEMPOTENT.contains(request.service().value()) ? config.retries : 0;
+        int attempts = onlyReads(request) ? config.retries : 0;
         return attempt(session(target), request.service().value(), routed, attempts);
+    }
+
+    /**
+     * Whether a request only reads, so that the client can send it again. A code of the tag services reads only on
+     * a tag or on the Symbol and Template objects: on another object the same code can change the device.
+     */
+    private static boolean onlyReads(ServiceRequest request) {
+        int service = request.service().value();
+        if (COMMON_READS.contains(service)) {
+            return true;
+        }
+        List<CipPath.Segment> path = request.path().segments();
+        if (!TAG_READS.contains(service) || path.isEmpty()) {
+            return false;
+        }
+        return path.get(0) instanceof CipPath.Symbol
+                || path.get(0) instanceof CipPath.Logical first && first.type() == CipPath.LogicalType.CLASS
+                        && (first.value() == TagCodec.SYMBOL_CLASS || first.value() == TagCodec.TEMPLATE_CLASS);
     }
 
     private CompletableFuture<ServiceReply> attempt(Session session, int service, CipData message, int retries) {
@@ -702,7 +729,9 @@ public final class EthipClient implements AutoCloseable {
      * @param target  device and route
      * @param options connection parameters
      * @return the connection; fails with {@link CipException} when the device refuses. When an electronic key does
-     *         not match, the message of the exception says which part differs.
+     *         not match, the message of the exception says which part differs. When the device has accepted the
+     *         connection and the client cannot use its reply, the stage fails with
+     *         {@link MalformedMessageException} and the client asks the device to close the connection.
      * @throws IllegalStateException before {@link #connect()}, or without
      *                               {@link Builder#originator(int, long) originator}
      */
@@ -740,13 +769,20 @@ public final class EthipClient implements AutoCloseable {
         return sent.thenCompose(reply -> {
             CipStatus status = reply.status();
             if (status.isSuccess()) {
-                ConnectionManager.Opened opened = decoded(session.address(), new ServiceCode(service), reply, x -> {
-                    ConnectionManager.Opened o = ConnectionManager.decodeOpened(x.data());
-                    if (!o.triad().equals(triad) || o.toConnectionId() != toId) {
-                        throw new MalformedMessageException("Forward_Open reply names another connection");
-                    }
-                    return o;
-                });
+                ConnectionManager.Opened opened;
+                try {
+                    opened = decoded(session.address(), new ServiceCode(service), reply, x -> {
+                        ConnectionManager.Opened o = ConnectionManager.decodeOpened(x.data());
+                        if (!o.triad().equals(triad) || o.toConnectionId() != toId) {
+                            throw new MalformedMessageException("Forward_Open reply names another connection");
+                        }
+                        return o;
+                    });
+                } catch (EthipException e) {
+                    // The device holds the connection until a timeout: ask it to close.
+                    forwardClose(session, triad, path);
+                    throw e;
+                }
                 return CompletableFuture.completedFuture(
                         new CipConnection(this, session, generation[0], opened, path, options.size()));
             }

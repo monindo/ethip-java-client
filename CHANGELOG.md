@@ -3,6 +3,26 @@
 The changes in each released version of this library, the most recent first. Each version also has a release page on
 GitHub, with how to get the files and how to verify them.
 
+## 0.2.1 - 2026-12-28
+
+- Fix: a BOOL whose type code gives its bit number, such as `0x03C1` for bit 3, now reads correctly. Before, the read of
+  a BOOL at bit 1 to 7 of its octet failed.
+- Security: with `retries`, the client sends the service codes `0x4C`, `0x52` and `0x55` again only on a tag and on the
+  Symbol and Template objects. Another object can use these codes to change the device. Before, the client could send
+  such a request more than one time.
+- Security: the client closes a connection as soon as the device announces a message above the limit. Before, it first
+  made a buffer of that size.
+- Fix: when the device accepts a class 3 connection that the client cannot use, the client asks the device to close it.
+  Before, the device kept it until its timeout.
+- Changed behaviour: a session reply with status 0 and no session handle fails with `MalformedMessageException`. Before,
+  the failure was an `EncapsulationException` with status 0.
+- Changed behaviour: `CipPath.Logical` refuses a class or an attribute above `0xFFFF` with `IllegalArgumentException`.
+- Documentation: the compatibility page counted one test with cipdip as passed, but it meets a deviation of that server.
+  The page now gives 167 of 185 tests, not 168.
+- The "Protocol anomaly" issue form no longer asks for the report of `ethip probe`. That report now holds the
+  addresses, names and values of a device.
+- No type or method was added or removed.
+
 ## 0.2.0 - 2026-12-25
 
 - Security: `LogixStructure.toMap()` refuses a structure whose members overlap too much. Before, a hostile device could
