@@ -41,7 +41,7 @@ Then add the dependency:
 <dependency>
     <groupId>com.monindo.protocol</groupId>
     <artifactId>ethip-client</artifactId>
-    <version>0.2.1</version>
+    <version>0.2.2</version>
 </dependency>
 ```
 

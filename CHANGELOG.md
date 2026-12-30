@@ -3,6 +3,11 @@
 The changes in each released version of this library, the most recent first. Each version also has a release page on
 GitHub, with how to get the files and how to verify them.
 
+## 0.2.2 - 2026-12-30
+
+- The code of the library did not change since 0.2.1. This release keeps the same version as the other ethip libraries.
+- Documentation: the README no longer says what was not tested. The compatibility page holds the test facts.
+
 ## 0.2.1 - 2026-12-28
 
 - Fix: a BOOL whose type code gives its bit number, such as `0x03C1` for bit 3, now reads correctly. Before, the read of
